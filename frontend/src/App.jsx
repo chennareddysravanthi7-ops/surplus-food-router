@@ -1,16 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MapContainer, TileLayer, Marker, Popup, Polyline } from 'react-leaflet';
+import {
+  MapContainer,
+  TileLayer,
+  Marker,
+  Popup,
+  Polyline,
+  useMap,
+  useMapEvents,
+} from 'react-leaflet';
 import {
   Clock,
   MapPin,
   Package,
   CheckCircle2,
-  Navigation,
   Utensils,
   Plus,
   X,
   Route,
   UserCheck,
+  Search,
+  ArrowDown,
+  ShieldCheck,
+  Sparkles,
+  ExternalLink,
 } from 'lucide-react';
 import L from 'leaflet';
 import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
@@ -26,6 +38,7 @@ L.Icon.Default.mergeOptions({
 
 const API_URL = 'http://127.0.0.1:8000/api/batches';
 const VOLUNTEER_STORAGE_KEY = 'surplus_router_volunteer_name';
+const DEFAULT_CENTER = [13.037, 80.17];
 
 function formatCountdown(expiresAt, nowMs = Date.now()) {
   if (!expiresAt) return '00:00';
@@ -38,6 +51,85 @@ function formatCountdown(expiresAt, nowMs = Date.now()) {
     return `${hours}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
   }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+async function geocodeAddress(query) {
+  const trimmed = query.trim();
+  if (!trimmed) return null;
+
+  const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(
+    trimmed
+  )}`;
+  const res = await fetch(url, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) throw new Error(`Geocoder HTTP ${res.status}`);
+  const results = await res.json();
+  if (!Array.isArray(results) || results.length === 0) return null;
+
+  return {
+    lat: Number(results[0].lat),
+    lng: Number(results[0].lon),
+    displayName: results[0].display_name,
+  };
+}
+
+async function reverseGeocode(lat, lng) {
+  const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${encodeURIComponent(
+    lat
+  )}&lon=${encodeURIComponent(lng)}`;
+  const res = await fetch(url, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) return null;
+  const data = await res.json();
+  return data?.display_name || null;
+}
+
+function MapViewportSync({ selectedId, center, routeKey, routeCoords }) {
+  const map = useMap();
+  const lastAppliedRef = useRef('');
+
+  useEffect(() => {
+    const signature =
+      routeCoords.length > 1 ? `route:${routeKey}` : `pin:${selectedId ?? 'default'}`;
+    if (lastAppliedRef.current === signature) return;
+    lastAppliedRef.current = signature;
+
+    if (routeCoords.length > 1) {
+      map.fitBounds(routeCoords, { padding: [50, 50], maxZoom: 14 });
+      return;
+    }
+    if (Array.isArray(center) && center.length === 2) {
+      map.setView(center, 13, { animate: false });
+    }
+  }, [selectedId, center, routeKey, routeCoords, map]);
+
+  return null;
+}
+
+function PickerClickHandler({ onPick }) {
+  useMapEvents({
+    click(e) {
+      onPick({ lat: e.latlng.lat, lng: e.latlng.lng });
+    },
+  });
+  return null;
+}
+
+function PickerCenterSync({ center }) {
+  const map = useMap();
+  const lastCenterRef = useRef('');
+
+  useEffect(() => {
+    if (!Array.isArray(center) || center.length !== 2) return;
+    const key = `${center[0].toFixed(5)},${center[1].toFixed(5)}`;
+    if (lastCenterRef.current === key) return;
+    lastCenterRef.current = key;
+    map.setView(center, map.getZoom() || 13, { animate: false });
+  }, [center, map]);
+
+  return null;
 }
 
 export default function App() {
@@ -54,7 +146,12 @@ export default function App() {
   const [volunteerName, setVolunteerName] = useState(
     () => localStorage.getItem(VOLUNTEER_STORAGE_KEY) || ''
   );
+  const [geocoding, setGeocoding] = useState(false);
+  const [geoStatus, setGeoStatus] = useState('');
+  const [resolvedCoords, setResolvedCoords] = useState(null);
+  const [pickerCenter, setPickerCenter] = useState(DEFAULT_CENTER);
   const expirySyncInFlight = useRef(false);
+  const syncedExpiredIdsRef = useRef(new Set());
 
   const [formData, setFormData] = useState({
     donor: '',
@@ -107,22 +204,24 @@ export default function App() {
   }, [loadBatches]);
 
   useEffect(() => {
-    const hasOverdueAvailable = batches.some(
+    const newlyOverdue = batches.filter(
       (b) =>
         b.status === 'AVAILABLE' &&
         b.expiresAt &&
-        new Date(b.expiresAt).getTime() <= nowTick
+        new Date(b.expiresAt).getTime() <= nowTick &&
+        !syncedExpiredIdsRef.current.has(b.id)
     );
-    if (hasOverdueAvailable) {
-      setBatches((prev) =>
-        prev.filter(
-          (b) =>
-            b.status === 'CLAIMED' ||
-            (b.expiresAt && new Date(b.expiresAt).getTime() > nowTick)
-        )
-      );
-      syncExpiredBatches();
-    }
+    if (newlyOverdue.length === 0) return;
+
+    newlyOverdue.forEach((b) => syncedExpiredIdsRef.current.add(b.id));
+    setBatches((prev) =>
+      prev.filter(
+        (b) =>
+          b.status === 'CLAIMED' ||
+          (b.expiresAt && new Date(b.expiresAt).getTime() > nowTick)
+      )
+    );
+    syncExpiredBatches();
   }, [batches, nowTick, syncExpiredBatches]);
 
   const activeBatches = useMemo(
@@ -140,9 +239,16 @@ export default function App() {
     [activeBatches]
   );
 
-  const availableCount = useMemo(
-    () => activeBatches.filter((b) => b.status === 'AVAILABLE').length,
+  const availableBatches = useMemo(
+    () => activeBatches.filter((b) => b.status === 'AVAILABLE'),
     [activeBatches]
+  );
+
+  const availableCount = availableBatches.length;
+
+  const totalAvailablePortions = useMemo(
+    () => availableBatches.reduce((sum, b) => sum + (Number(b.portions) || 0), 0),
+    [availableBatches]
   );
 
   const visibleBatches = useMemo(() => {
@@ -153,10 +259,30 @@ export default function App() {
     });
   }, [activeBatches, dietaryFilter, statusFilter]);
 
+  const selectedBatch = useMemo(
+    () => visibleBatches.find((b) => b.id === selectedId) || null,
+    [visibleBatches, selectedId]
+  );
+
+  const mapCenter = useMemo(() => {
+    if (selectedBatch) return [selectedBatch.lat, selectedBatch.lng];
+    if (visibleBatches.length > 0) return [visibleBatches[0].lat, visibleBatches[0].lng];
+    return DEFAULT_CENTER;
+  }, [selectedBatch, visibleBatches]);
+
+  const claimedRouteKey = useMemo(
+    () =>
+      claimedBatches
+        .map((b) => `${b.id}:${b.lng.toFixed(5)},${b.lat.toFixed(5)}`)
+        .join(';'),
+    [claimedBatches]
+  );
+
   useEffect(() => {
     if (claimedBatches.length < 2) {
       setRouteCoords([]);
       setRouteStats(null);
+      setRouteLoading(false);
       return;
     }
 
@@ -184,14 +310,64 @@ export default function App() {
       .catch((err) => {
         if (err.name !== 'AbortError') {
           console.error('OSRM routing error:', err);
-          setRouteCoords([]);
-          setRouteStats(null);
         }
       })
       .finally(() => setRouteLoading(false));
 
     return () => controller.abort();
-  }, [claimedBatches]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [claimedRouteKey]);
+
+  const handlePickOnMap = async (coords) => {
+    setResolvedCoords(coords);
+    setPickerCenter([coords.lat, coords.lng]);
+    setGeoStatus(`Pinned at ${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`);
+
+    try {
+      const label = await reverseGeocode(coords.lat, coords.lng);
+      if (label) {
+        setFormData((prev) => ({
+          ...prev,
+          address: prev.address.trim()
+            ? prev.address
+            : label.split(',').slice(0, 3).join(',').trim(),
+        }));
+        setGeoStatus(`Pinned: ${label}`);
+      }
+    } catch (err) {
+      console.error('Reverse geocode error:', err);
+    }
+  };
+
+  const handleLookupAddress = async () => {
+    const query = formData.address.trim();
+    if (!query) {
+      setGeoStatus(
+        'Type a city or street first (e.g., Gachibowli, Hyderabad), or click the map.'
+      );
+      return;
+    }
+    setGeocoding(true);
+    setGeoStatus('');
+    try {
+      const hit = await geocodeAddress(query);
+      if (!hit) {
+        setResolvedCoords(null);
+        setGeoStatus(
+          'Location not found. Try adding the city/state or click directly on the map.'
+        );
+        return;
+      }
+      setResolvedCoords({ lat: hit.lat, lng: hit.lng });
+      setPickerCenter([hit.lat, hit.lng]);
+      setGeoStatus(`Pinned: ${hit.displayName}`);
+    } catch (err) {
+      console.error('Geocoding error:', err);
+      setGeoStatus('Could not reach OpenStreetMap geocoder right now.');
+    } finally {
+      setGeocoding(false);
+    }
+  };
 
   const handleClaim = async (id) => {
     const trimmed = volunteerName.trim();
@@ -244,15 +420,39 @@ export default function App() {
     e.preventDefault();
     if (!formData.donor.trim() || !formData.item.trim()) return;
 
+    const addressQuery = formData.address.trim();
+    let coords = resolvedCoords;
+
+    if (!coords && addressQuery) {
+      setGeocoding(true);
+      try {
+        const hit = await geocodeAddress(addressQuery);
+        if (hit) {
+          coords = { lat: hit.lat, lng: hit.lng };
+        }
+      } catch (err) {
+        console.error('Submit geocoding error:', err);
+      } finally {
+        setGeocoding(false);
+      }
+    }
+
+    if (!coords) {
+      alert(
+        'Click the map to drop a pickup pin, or click the search icon with a fuller address.'
+      );
+      return;
+    }
+
     const payload = {
-      donor: formData.donor,
-      item: formData.item,
+      donor: formData.donor.trim(),
+      item: formData.item.trim(),
       portions: Number(formData.portions),
       dietary: formData.dietary,
       minsLeft: Number(formData.minsLeft),
-      address: formData.address || 'Porur, Chennai',
-      lat: 13.037 + (Math.random() - 0.5) * 0.02,
-      lng: 80.17 + (Math.random() - 0.5) * 0.02,
+      address: addressQuery || `${coords.lat.toFixed(4)}, ${coords.lng.toFixed(4)}`,
+      lat: coords.lat,
+      lng: coords.lng,
     };
 
     try {
@@ -277,6 +477,8 @@ export default function App() {
         minsLeft: 60,
         address: '',
       });
+      setResolvedCoords(null);
+      setGeoStatus('');
       setIsModalOpen(false);
     } catch (err) {
       console.error('Failed to add batch:', err);
@@ -284,265 +486,482 @@ export default function App() {
     }
   };
 
-  return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
-      <header className="bg-emerald-700 text-white px-6 py-4 shadow-sm flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="bg-white/15 p-2 rounded-lg">
-            <Utensils className="w-6 h-6" />
-          </div>
-          <div>
-            <h1 className="text-xl font-bold tracking-tight">Surplus Food Router</h1>
-            <p className="text-xs text-emerald-100">Open-Source Live Food Rescue Board</p>
-          </div>
-        </div>
+  const openModal = () => {
+    setResolvedCoords(null);
+    setGeoStatus('');
+    setPickerCenter(mapCenter);
+    setIsModalOpen(true);
+  };
 
-        <div className="flex items-center gap-3 text-sm">
-          <span className="bg-emerald-800/70 px-3 py-1.5 rounded-full font-medium hidden sm:inline">
-            {availableCount} Available
-          </span>
-          <span className="bg-white text-emerald-800 px-3 py-1.5 rounded-full font-semibold hidden sm:inline">
-            {claimedBatches.length} Claimed
-          </span>
-          <button
-            onClick={() => setIsModalOpen(true)}
-            className="flex items-center gap-1.5 bg-amber-400 hover:bg-amber-300 text-slate-900 font-semibold px-4 py-2 rounded-lg transition cursor-pointer shadow-sm"
-          >
-            <Plus className="w-4 h-4" /> Post Batch
-          </button>
+  return (
+    <div className="min-h-screen flex flex-col bg-[#FAF9F6] text-slate-900">
+      {/* Sticky Glass Navigation Bar */}
+      <header className="sticky top-0 z-40 bg-white/85 backdrop-blur-md border-b border-slate-200/80">
+        <div className="max-w-7xl mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-4">
+          <a href="#top" className="flex items-center gap-2.5 group">
+            <div className="w-9 h-9 rounded-xl bg-emerald-900 text-amber-300 flex items-center justify-center shadow-sm">
+              <Utensils className="w-4 h-4" />
+            </div>
+            <div className="leading-tight">
+              <span className="font-bold text-slate-900 tracking-tight text-base">
+                Surplus Food Router
+              </span>
+              <span className="hidden sm:block text-[11px] text-slate-500 font-medium">
+                Live Community Rescue Network
+              </span>
+            </div>
+          </a>
+
+          <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600">
+            <a href="#live-board" className="hover:text-emerald-900 transition">
+              Live Board
+            </a>
+            <a href="#how-it-works" className="hover:text-emerald-900 transition">
+              How It Works
+            </a>
+            <a
+              href="https://github.com/chennareddysravanthi7-ops/surplus-food-router"
+              target="_blank"
+              rel="noreferrer"
+              className="hover:text-emerald-900 transition flex items-center gap-1.5"
+            >
+              <ExternalLink className="w-4 h-4" /> GitHub
+            </a>
+          </nav>
+
+          <div className="flex items-center gap-3">
+            <span className="hidden sm:inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200/70 px-3 py-1.5 rounded-full">
+              <span className="w-2 h-2 rounded-full bg-emerald-500" />
+              Live API
+            </span>
+            <button
+              onClick={openModal}
+              className="inline-flex items-center gap-1.5 bg-emerald-900 hover:bg-emerald-800 text-white text-sm font-semibold px-4 py-2 rounded-xl shadow-sm transition cursor-pointer"
+            >
+              <Plus className="w-4 h-4 text-amber-300" /> Post Batch
+            </button>
+          </div>
         </div>
       </header>
 
       {errorMsg && (
-        <div className="bg-red-600 text-white text-sm px-6 py-2.5 font-medium">
+        <div className="bg-red-600 text-white text-sm px-6 py-2.5 font-medium text-center">
           {errorMsg}
         </div>
       )}
 
-      <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-0">
-        <section className="lg:col-span-5 xl:col-span-4 p-4 overflow-y-auto max-h-[calc(100vh-72px)] space-y-3 border-r border-slate-200 bg-white">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500">
-              Nearby Active Batches ({visibleBatches.length})
+      {/* Editorial Hero Section */}
+      <section id="top" className="relative overflow-hidden border-b border-slate-200/80 bg-[#FAF9F6]">
+        <div className="max-w-7xl mx-auto px-5 sm:px-8 pt-12 pb-14 lg:pt-16 lg:pb-16">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
+            <div className="lg:col-span-7 space-y-6">
+              <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-900 bg-amber-100/80 border border-amber-200 px-3 py-1 rounded-full">
+                <Sparkles className="w-3.5 h-3.5 text-amber-600" />
+                Zero-Waste Civic Tech • Open Source
+              </div>
+
+              <h1 className="text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight text-slate-950 leading-[1.08]">
+                Rescue surplus meals before the clock runs out.
+              </h1>
+
+              <p className="text-base sm:text-lg text-slate-600 max-w-2xl leading-relaxed">
+                Connecting local bakeries, hostels, and event halls with volunteers in real time.
+                Every unclaimed batch auto-expires on schedule, and multiple claimed pickups
+                generate an instant OSRM driving route.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <a
+                  href="#live-board"
+                  className="inline-flex items-center gap-2 bg-emerald-900 hover:bg-emerald-800 text-white font-semibold px-6 py-3 rounded-xl shadow-sm transition"
+                >
+                  Browse Live Batches
+                  <ArrowDown className="w-4 h-4 text-amber-300" />
+                </a>
+                <button
+                  onClick={openModal}
+                  className="inline-flex items-center gap-2 bg-white hover:bg-slate-50 text-slate-900 border border-slate-300 font-semibold px-6 py-3 rounded-xl shadow-sm transition cursor-pointer"
+                >
+                  Post Surplus Food
+                </button>
+              </div>
+            </div>
+
+            {/* Live Impact Strip */}
+            <div className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-1 gap-4">
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    Active Available
+                  </p>
+                  <p className="mt-1 text-3xl font-bold text-slate-950 tabular-nums">
+                    {availableCount}
+                  </p>
+                  <p className="text-xs text-slate-500 mt-0.5">Open batches on the map</p>
+                </div>
+                <div className="w-11 h-11 rounded-xl bg-sky-50 text-sky-700 flex items-center justify-center">
+                  <MapPin className="w-5 h-5" />
+                </div>
+              </div>
+
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    Portions Ready
+                  </p>
+                  <p className="mt-1 text-3xl font-bold text-emerald-900 tabular-nums">
+                    {totalAvailablePortions}
+                  </p>
+                  <p className="text-xs text-slate-500 mt-0.5">Fresh meals awaiting pickup</p>
+                </div>
+                <div className="w-11 h-11 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center">
+                  <Package className="w-5 h-5" />
+                </div>
+              </div>
+
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    Claimed Stops
+                  </p>
+                  <p className="mt-1 text-3xl font-bold text-amber-600 tabular-nums">
+                    {claimedBatches.length}
+                  </p>
+                  <p className="text-xs text-slate-500 mt-0.5">Locked for volunteer pickup</p>
+                </div>
+                <div className="w-11 h-11 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
+                  <Route className="w-5 h-5" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Live Rescue Board */}
+      <section id="live-board" className="max-w-7xl w-full mx-auto px-4 sm:px-8 py-10">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-6">
+          <div>
+            <h2 className="text-2xl font-bold tracking-tight text-slate-950">
+              Live Rescue Board
             </h2>
-            <span className="text-xs text-emerald-600 flex items-center gap-1 font-medium">
-              <Navigation className="w-3.5 h-3.5" /> Live API
+            <p className="text-sm text-slate-600 mt-1">
+              Claim batches below to lock them and calculate an optimized driving route.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 text-xs font-medium text-slate-600">
+            <span className="inline-flex items-center gap-1.5 bg-white border border-slate-200 px-3 py-1.5 rounded-full">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" /> Auto-expires unclaimed batches
             </span>
           </div>
+        </div>
 
-          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
-            <div className="flex items-center gap-2">
-              <UserCheck className="w-4 h-4 text-emerald-700 shrink-0" />
-              <input
-                type="text"
-                placeholder="Volunteer / NGO name for claims..."
-                value={volunteerName}
-                onChange={(e) => setVolunteerName(e.target.value)}
-                className="w-full px-2.5 py-1.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              />
+        <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden grid grid-cols-1 lg:grid-cols-12">
+          {/* Sidebar List */}
+          <aside className="lg:col-span-5 xl:col-span-4 p-5 overflow-y-auto max-h-[680px] space-y-3 border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-50/40">
+            <div className="p-3.5 rounded-2xl bg-white border border-slate-200 space-y-3 shadow-2xs">
+              <div className="flex items-center gap-2">
+                <UserCheck className="w-4 h-4 text-emerald-800 shrink-0" />
+                <input
+                  type="text"
+                  placeholder="Volunteer / NGO name for claims..."
+                  value={volunteerName}
+                  onChange={(e) => setVolunteerName(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                {['ALL', 'Veg', 'Non-Veg', 'Mixed'].map((diet) => (
+                  <button
+                    key={diet}
+                    onClick={() => setDietaryFilter(diet)}
+                    className={`px-3 py-1 rounded-full font-medium transition cursor-pointer ${
+                      dietaryFilter === diet
+                        ? 'bg-emerald-900 text-white'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {diet === 'ALL' ? 'All Diet' : diet}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                {['ALL', 'AVAILABLE', 'CLAIMED'].map((status) => (
+                  <button
+                    key={status}
+                    onClick={() => setStatusFilter(status)}
+                    className={`px-3 py-1 rounded-full font-medium transition cursor-pointer ${
+                      statusFilter === status
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {status === 'ALL' ? 'All Status' : status}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              {['ALL', 'Veg', 'Non-Veg', 'Mixed'].map((diet) => (
+            {visibleBatches.length === 0 ? (
+              <div className="p-8 text-center text-sm text-slate-500 border border-dashed border-slate-300 rounded-2xl bg-white">
+                No active batches match your filters right now.
                 <button
-                  key={diet}
-                  onClick={() => setDietaryFilter(diet)}
-                  className={`px-2.5 py-1 rounded-full font-medium transition cursor-pointer ${
-                    dietaryFilter === diet
-                      ? 'bg-emerald-700 text-white'
-                      : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
-                  }`}
+                  onClick={openModal}
+                  className="block mx-auto mt-3 text-emerald-800 font-semibold hover:underline cursor-pointer"
                 >
-                  {diet === 'ALL' ? 'All Diet' : diet}
+                  + Post the first batch
                 </button>
-              ))}
-            </div>
+              </div>
+            ) : (
+              visibleBatches.map((batch) => {
+                const remainingMs = batch.expiresAt
+                  ? Math.max(0, new Date(batch.expiresAt).getTime() - nowTick)
+                  : 0;
+                const isUrgent = batch.status === 'AVAILABLE' && remainingMs <= 30 * 60 * 1000;
+                const isSelected = batch.id === selectedId;
+                const accentBorder =
+                  batch.status === 'CLAIMED'
+                    ? 'border-l-emerald-600'
+                    : isUrgent
+                    ? 'border-l-amber-500'
+                    : 'border-l-sky-500';
 
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              {['ALL', 'AVAILABLE', 'CLAIMED'].map((status) => (
-                <button
-                  key={status}
-                  onClick={() => setStatusFilter(status)}
-                  className={`px-2.5 py-1 rounded-full font-medium transition cursor-pointer ${
-                    statusFilter === status
-                      ? 'bg-slate-900 text-white'
-                      : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
-                  }`}
-                >
-                  {status === 'ALL' ? 'All Status' : status}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {visibleBatches.length === 0 ? (
-            <div className="p-6 text-center text-sm text-slate-500 border border-dashed border-slate-300 rounded-xl">
-              No active batches available right now.
-            </div>
-          ) : (
-            visibleBatches.map((batch) => {
-              const remainingMs = batch.expiresAt
-                ? Math.max(0, new Date(batch.expiresAt).getTime() - nowTick)
-                : 0;
-              const isUrgent = batch.status === 'AVAILABLE' && remainingMs <= 30 * 60 * 1000;
-              const isSelected = batch.id === selectedId;
-
-              return (
-                <div
-                  key={batch.id}
-                  onClick={() => setSelectedId(batch.id)}
-                  className={`p-4 rounded-xl border transition cursor-pointer ${
-                    isSelected
-                      ? 'border-emerald-500 ring-2 ring-emerald-100 bg-emerald-50/30'
-                      : 'border-slate-200 hover:border-slate-300 bg-white'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <h3 className="font-semibold text-slate-900">{batch.item}</h3>
-                      <p className="text-sm text-slate-600">{batch.donor}</p>
-                    </div>
-                    <span
-                      className={`text-xs font-semibold px-2.5 py-1 rounded-full whitespace-nowrap tabular-nums ${
-                        batch.status === 'CLAIMED'
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : isUrgent
-                          ? 'bg-amber-100 text-amber-800'
-                          : 'bg-sky-100 text-sky-800'
-                      }`}
-                    >
-                      {batch.status === 'CLAIMED'
-                        ? 'Claimed'
-                        : formatCountdown(batch.expiresAt, nowTick)}
-                    </span>
-                  </div>
-
-                  <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
-                    <span className="flex items-center gap-1">
-                      <Package className="w-3.5 h-3.5 text-slate-400" />
-                      {batch.portions} portions
-                    </span>
-                    <span className="flex items-center gap-1">
-                      <Clock className="w-3.5 h-3.5 text-slate-400" />
-                      {batch.dietary}
-                    </span>
-                    <span className="flex items-center gap-1">
-                      <MapPin className="w-3.5 h-3.5 text-slate-400" />
-                      {batch.address}
-                    </span>
-                  </div>
-
-                  {batch.status === 'CLAIMED' && batch.claimedBy && (
-                    <div className="mt-2.5 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between">
-                      <span>
-                        Claimed by <strong>{batch.claimedBy}</strong>
-                      </span>
-                      {batch.claimedAt && (
-                        <span className="text-emerald-700/80">
-                          {new Date(batch.claimedAt).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                        </span>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="mt-4">
-                    {batch.status === 'AVAILABLE' ? (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleClaim(batch.id);
-                        }}
-                        className="w-full py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium transition cursor-pointer"
+                return (
+                  <div
+                    key={batch.id}
+                    onClick={() => setSelectedId(batch.id)}
+                    className={`p-4 rounded-2xl border border-l-4 transition cursor-pointer bg-white ${accentBorder} ${
+                      isSelected
+                        ? 'border-emerald-400 ring-2 ring-emerald-100 shadow-sm'
+                        : 'border-slate-200 hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h3 className="font-semibold text-slate-950">{batch.item}</h3>
+                        <p className="text-sm text-slate-600">{batch.donor}</p>
+                      </div>
+                      <span
+                        className={`text-xs font-semibold px-2.5 py-1 rounded-full whitespace-nowrap tabular-nums ${
+                          batch.status === 'CLAIMED'
+                            ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                            : isUrgent
+                            ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                            : 'bg-sky-50 text-sky-800 border border-sky-200'
+                        }`}
                       >
-                        Claim Pickup Batch
-                      </button>
-                    ) : (
-                      <div className="flex items-center gap-2">
-                        <div className="flex-1 py-2 px-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-medium flex items-center justify-center gap-1.5">
-                          <CheckCircle2 className="w-4 h-4" /> Locked
-                        </div>
+                        {batch.status === 'CLAIMED'
+                          ? 'Claimed'
+                          : formatCountdown(batch.expiresAt, nowTick)}
+                      </span>
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                      <span className="flex items-center gap-1">
+                        <Package className="w-3.5 h-3.5 text-slate-400" />
+                        {batch.portions} portions
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <Clock className="w-3.5 h-3.5 text-slate-400" />
+                        {batch.dietary}
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <MapPin className="w-3.5 h-3.5 text-slate-400" />
+                        {batch.address}
+                      </span>
+                    </div>
+
+                    {batch.status === 'CLAIMED' && batch.claimedBy && (
+                      <div className="mt-2.5 text-xs text-emerald-900 bg-emerald-50/80 border border-emerald-200/80 rounded-xl px-3 py-1.5 flex items-center justify-between">
+                        <span>
+                          Claimed by <strong>{batch.claimedBy}</strong>
+                        </span>
+                        {batch.claimedAt && (
+                          <span className="text-emerald-700/80">
+                            {new Date(batch.claimedAt).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="mt-3.5">
+                      {batch.status === 'AVAILABLE' ? (
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleRelease(batch.id);
+                            handleClaim(batch.id);
                           }}
-                          className="py-2 px-3 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 text-sm font-medium transition cursor-pointer"
+                          className="w-full py-2 px-3 rounded-xl bg-emerald-900 hover:bg-emerald-800 text-white text-sm font-medium transition cursor-pointer"
                         >
-                          Release Claim
+                          Claim Pickup Batch
                         </button>
-                      </div>
-                    )}
+                      ) : (
+                        <div className="flex items-center gap-2">
+                          <div className="flex-1 py-2 px-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-medium flex items-center justify-center gap-1.5">
+                            <CheckCircle2 className="w-4 h-4" /> Locked
+                          </div>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRelease(batch.id);
+                            }}
+                            className="py-2 px-3 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-sm font-medium transition cursor-pointer"
+                          >
+                            Release
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
-              );
-            })
-          )}
-        </section>
-
-        <section className="lg:col-span-7 xl:col-span-8 h-[450px] lg:h-[calc(100vh-72px)] relative">
-          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[400] bg-white/95 backdrop-blur border border-slate-200 shadow-md rounded-full px-4 py-2 text-xs sm:text-sm flex items-center gap-3">
-            <Route className="w-4 h-4 text-emerald-700 shrink-0" />
-            {claimedBatches.length < 2 ? (
-              <span className="text-slate-600">
-                Claim at least <strong>2 batches</strong> to calculate an OSRM pickup route
-              </span>
-            ) : routeLoading ? (
-              <span className="text-slate-600">Calculating OSRM route…</span>
-            ) : routeStats ? (
-              <span className="text-slate-900 font-medium">
-                {routeStats.stops} stops • <strong>{routeStats.distanceKm} km</strong> •{' '}
-                <strong>~{routeStats.etaMins} min</strong> driving ETA
-              </span>
-            ) : (
-              <span className="text-amber-700">Route unavailable right now</span>
+                );
+              })
             )}
-          </div>
+          </aside>
 
-          <MapContainer
-            center={[13.037, 80.17]}
-            zoom={14}
-            scrollWheelZoom={true}
-            className="h-full w-full"
-          >
-            <TileLayer
-              attribution='&copy; OpenStreetMap contributors'
-              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-            />
-            {routeCoords.length > 1 && (
-              <Polyline
-                positions={routeCoords}
-                pathOptions={{ color: '#047857', weight: 5, opacity: 0.85 }}
+          {/* Interactive Map */}
+          <div className="lg:col-span-7 xl:col-span-8 h-[480px] lg:h-[680px] relative">
+            <div className="absolute top-4 left-1/2 -translate-x-1/2 z-[400] bg-white/95 backdrop-blur-md border border-slate-200 shadow-md rounded-full px-4 py-2 text-xs sm:text-sm flex items-center gap-2.5 max-w-[92%]">
+              <Route className="w-4 h-4 text-emerald-800 shrink-0" />
+              {claimedBatches.length < 2 ? (
+                <span className="text-slate-600 truncate">
+                  Claim at least <strong>2 batches</strong> to calculate an OSRM route
+                </span>
+              ) : routeStats ? (
+                <span className="text-slate-900 font-medium truncate">
+                  {routeStats.stops} stops • <strong>{routeStats.distanceKm} km</strong> •{' '}
+                  <strong>~{routeStats.etaMins} min</strong> driving ETA
+                  {routeLoading ? ' (updating…)' : ''}
+                </span>
+              ) : (
+                <span className="text-slate-600">Calculating OSRM route…</span>
+              )}
+            </div>
+
+            <MapContainer
+              center={DEFAULT_CENTER}
+              zoom={13}
+              scrollWheelZoom={true}
+              className="h-full w-full"
+            >
+              <TileLayer
+                attribution='&copy; OpenStreetMap contributors'
+                url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
               />
-            )}
-            {visibleBatches.map((batch) => (
-              <Marker key={batch.id} position={[batch.lat, batch.lng]}>
-                <Popup>
-                  <div className="text-sm">
-                    <p className="font-semibold text-slate-900">{batch.item}</p>
-                    <p className="text-slate-600">{batch.donor}</p>
-                    <p className="mt-1 text-xs font-medium text-emerald-700">
-                      {batch.portions} portions • {batch.status}
-                      {batch.claimedBy ? ` (${batch.claimedBy})` : ''}
-                    </p>
-                  </div>
-                </Popup>
-              </Marker>
-            ))}
-          </MapContainer>
-        </section>
-      </main>
+              <MapViewportSync
+                selectedId={selectedId}
+                center={mapCenter}
+                routeKey={claimedRouteKey}
+                routeCoords={routeCoords}
+              />
+              {routeCoords.length > 1 && (
+                <Polyline
+                  positions={routeCoords}
+                  pathOptions={{ color: '#065F46', weight: 5, opacity: 0.9 }}
+                />
+              )}
+              {visibleBatches.map((batch) => (
+                <Marker
+                  key={batch.id}
+                  position={[batch.lat, batch.lng]}
+                  eventHandlers={{ click: () => setSelectedId(batch.id) }}
+                >
+                  <Popup>
+                    <div className="text-sm">
+                      <p className="font-semibold text-slate-900">{batch.item}</p>
+                      <p className="text-slate-600">{batch.donor}</p>
+                      <p className="text-xs text-slate-500">{batch.address}</p>
+                      <p className="mt-1 text-xs font-medium text-emerald-700">
+                        {batch.portions} portions • {batch.status}
+                        {batch.claimedBy ? ` (${batch.claimedBy})` : ''}
+                      </p>
+                    </div>
+                  </Popup>
+                </Marker>
+              ))}
+            </MapContainer>
+          </div>
+        </div>
+      </section>
 
+      {/* How It Works */}
+      <section id="how-it-works" className="max-w-7xl w-full mx-auto px-5 sm:px-8 pb-16 pt-4">
+        <div className="text-center max-w-xl mx-auto mb-10">
+          <h2 className="text-2xl font-bold tracking-tight text-slate-950">How It Works</h2>
+          <p className="text-sm text-slate-600 mt-1.5">
+            Three simple steps to move surplus food safely before expiry.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          {[
+            {
+              step: '01',
+              title: 'Donors Post Surplus',
+              desc: 'Bakeries, hostels, or halls enter portions, dietary tags, pickup window, and pinpoint the exact address on the map.',
+            },
+            {
+              step: '02',
+              title: 'Volunteers Claim & Lock',
+              desc: 'Verified volunteers claim available batches under their name, locking them so no two teams head to the same pickup.',
+            },
+            {
+              step: '03',
+              title: 'Auto-Routed Pickup',
+              desc: 'Claim two or more stops and OSRM draws the driving route with live distance and ETA directly on the board.',
+            },
+          ].map((item) => (
+            <div
+              key={item.step}
+              className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs"
+            >
+              <span className="inline-block text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full mb-4">
+                Step {item.step}
+              </span>
+              <h3 className="text-lg font-semibold text-slate-950">{item.title}</h3>
+              <p className="text-sm text-slate-600 mt-2 leading-relaxed">{item.desc}</p>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Footer */}
+      <footer className="mt-auto border-t border-slate-200 bg-white">
+        <div className="max-w-7xl mx-auto px-5 sm:px-8 py-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500">
+          <div className="flex items-center gap-2 font-medium text-slate-700">
+            <Utensils className="w-4 h-4 text-emerald-800" />
+            <span>Surplus Food Router</span>
+          </div>
+          <p>Built with FastAPI • React • Leaflet • OpenStreetMap • OSRM</p>
+          <a
+            href="https://github.com/chennareddysravanthi7-ops/surplus-food-router"
+            target="_blank"
+            rel="noreferrer"
+            className="hover:text-emerald-900 font-medium transition"
+          >
+            Source on GitHub →
+          </a>
+        </div>
+      </footer>
+
+      {/* Post Batch Modal */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-xl max-w-md w-full p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="text-lg font-bold text-slate-900">Post Surplus Food Batch</h2>
+        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl shadow-2xl max-w-lg w-full p-6 max-h-[92vh] overflow-y-auto border border-slate-200">
+            <div className="flex items-center justify-between mb-5">
+              <div>
+                <h2 className="text-lg font-bold text-slate-950">Post Surplus Food Batch</h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Search an address or click the mini-map to drop your pickup pin.
+                </p>
+              </div>
               <button
                 onClick={() => setIsModalOpen(false)}
-                className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -557,7 +976,7 @@ export default function App() {
                   placeholder="e.g., Annapoorna Bakery"
                   value={formData.donor}
                   onChange={(e) => setFormData({ ...formData, donor: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
                 />
               </div>
 
@@ -569,7 +988,7 @@ export default function App() {
                   placeholder="e.g., 15 boxes of veg biryani"
                   value={formData.item}
                   onChange={(e) => setFormData({ ...formData, item: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
                 />
               </div>
 
@@ -582,7 +1001,7 @@ export default function App() {
                     required
                     value={formData.portions}
                     onChange={(e) => setFormData({ ...formData, portions: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
                   />
                 </div>
                 <div>
@@ -590,7 +1009,7 @@ export default function App() {
                   <select
                     value={formData.dietary}
                     onChange={(e) => setFormData({ ...formData, dietary: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600 bg-white"
                   >
                     <option value="Veg">Veg</option>
                     <option value="Non-Veg">Non-Veg</option>
@@ -599,7 +1018,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">Valid For (mins)</label>
                   <input
@@ -609,26 +1028,78 @@ export default function App() {
                     required
                     value={formData.minsLeft}
                     onChange={(e) => setFormData({ ...formData, minsLeft: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
                   />
                 </div>
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">Area / Address</label>
-                  <input
-                    type="text"
-                    placeholder="e.g., Porur Junction"
-                    value={formData.address}
-                    onChange={(e) => setFormData({ ...formData, address: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                  />
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g., Gachibowli, Hyderabad"
+                      value={formData.address}
+                      onChange={(e) => {
+                        setResolvedCoords(null);
+                        setGeoStatus('');
+                        setFormData({ ...formData, address: e.target.value });
+                      }}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleLookupAddress}
+                      disabled={geocoding}
+                      className="px-2.5 py-2 border border-slate-300 rounded-xl hover:bg-slate-100 text-slate-700 shrink-0 cursor-pointer disabled:opacity-60"
+                      title="Find coordinates on map"
+                    >
+                      <Search className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
               </div>
 
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs text-slate-600">
+                  <span className="font-medium">Click map to drop pickup pin</span>
+                  {resolvedCoords && (
+                    <span className="tabular-nums text-emerald-800 font-medium">
+                      {resolvedCoords.lat.toFixed(4)}, {resolvedCoords.lng.toFixed(4)}
+                    </span>
+                  )}
+                </div>
+                <div className="h-48 w-full rounded-2xl overflow-hidden border border-slate-300">
+                  <MapContainer
+                    center={pickerCenter}
+                    zoom={12}
+                    scrollWheelZoom={true}
+                    className="h-full w-full"
+                  >
+                    <TileLayer
+                      attribution='&copy; OpenStreetMap contributors'
+                      url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                    />
+                    <PickerCenterSync center={pickerCenter} />
+                    <PickerClickHandler onPick={handlePickOnMap} />
+                    {resolvedCoords && (
+                      <Marker position={[resolvedCoords.lat, resolvedCoords.lng]} />
+                    )}
+                  </MapContainer>
+                </div>
+              </div>
+
+              {geoStatus && (
+                <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+                  {geocoding ? 'Searching map coordinates…' : geoStatus}
+                </p>
+              )}
+
               <button
                 type="submit"
-                className="w-full mt-2 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg transition cursor-pointer"
+                disabled={geocoding}
+                className="w-full mt-2 py-2.5 bg-emerald-900 hover:bg-emerald-800 text-white font-semibold rounded-xl transition cursor-pointer disabled:opacity-60"
               >
-                Publish Batch to Map
+                {geocoding ? 'Locating Address…' : 'Publish Batch to Map'}
               </button>
             </form>
           </div>
