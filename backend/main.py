@@ -215,6 +215,22 @@ def get_current_user(
     return user
 
 
+def require_role(required_role: str):
+    def _dependency(current_user: User = Depends(get_current_user)) -> User:
+        if current_user.role != required_role:
+            raise HTTPException(
+                status_code=403,
+                detail=f"{required_role} role required for this action",
+            )
+        return current_user
+
+    return _dependency
+
+
+require_donor = require_role("Donor")
+require_volunteer = require_role("Volunteer")
+
+
 def expire_overdue_batches(db: Session) -> int:
     now = utc_now()
     rows = db.query(FoodBatch).filter(FoodBatch.status == "AVAILABLE").all()
@@ -318,11 +334,16 @@ def run_expire_check(db: Session = Depends(get_db)):
 
 
 @app.post("/api/batches", response_model=BatchOut)
-def create_batch(payload: BatchCreate, db: Session = Depends(get_db)):
+def create_batch(
+    payload: BatchCreate,
+    current_user: User = Depends(require_donor),
+    db: Session = Depends(get_db),
+):
     mins = max(1, payload.minsLeft)
     expires_at = utc_now() + timedelta(minutes=mins)
+    donor_name = payload.donor.strip() or current_user.name
     batch = FoodBatch(
-        donor=payload.donor,
+        donor=donor_name,
         item=payload.item,
         portions=payload.portions,
         dietary=payload.dietary,
@@ -343,6 +364,7 @@ def create_batch(payload: BatchCreate, db: Session = Depends(get_db)):
 def claim_batch(
     batch_id: int,
     payload: Optional[ClaimRequest] = None,
+    current_user: User = Depends(require_volunteer),
     db: Session = Depends(get_db),
 ):
     expire_overdue_batches(db)
@@ -354,9 +376,9 @@ def claim_batch(
     if batch.status == "CLAIMED":
         raise HTTPException(status_code=400, detail="Batch already claimed")
 
-    volunteer = (payload.volunteerName or "").strip() if payload else ""
+    requested_name = (payload.volunteerName or "").strip() if payload else ""
     batch.status = "CLAIMED"
-    batch.claimed_by = volunteer or "Volunteer"
+    batch.claimed_by = requested_name or current_user.name
     batch.claimed_at = utc_now()
     db.commit()
     db.refresh(batch)
@@ -364,7 +386,11 @@ def claim_batch(
 
 
 @app.post("/api/batches/{batch_id}/release", response_model=BatchOut)
-def release_batch(batch_id: int, db: Session = Depends(get_db)):
+def release_batch(
+    batch_id: int,
+    current_user: User = Depends(require_volunteer),
+    db: Session = Depends(get_db),
+):
     batch = db.query(FoodBatch).filter(FoodBatch.id == batch_id).first()
     if not batch:
         raise HTTPException(status_code=404, detail="Batch not found")
