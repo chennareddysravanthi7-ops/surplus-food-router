@@ -23,6 +23,10 @@ import {
   ShieldCheck,
   Sparkles,
   ExternalLink,
+  Copy,
+  Check,
+  Navigation,
+  Leaf,
 } from 'lucide-react';
 import L from 'leaflet';
 import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
@@ -84,6 +88,23 @@ async function reverseGeocode(lat, lng) {
   if (!res.ok) return null;
   const data = await res.json();
   return data?.display_name || null;
+}
+
+function buildGoogleMapsUrl(stops) {
+  if (!stops || stops.length < 2) return '#';
+  const origin = `${stops[0].lat},${stops[0].lng}`;
+  const destination = `${stops[stops.length - 1].lat},${stops[stops.length - 1].lng}`;
+  const middle = stops.slice(1, -1).map((s) => `${s.lat},${s.lng}`);
+  const params = new URLSearchParams({
+    api: '1',
+    origin,
+    destination,
+    travelmode: 'driving',
+  });
+  if (middle.length > 0) {
+    params.set('waypoints', middle.join('|'));
+  }
+  return `https://www.google.com/maps/dir/?${params.toString()}`;
 }
 
 function MapViewportSync({ selectedId, center, routeKey, routeCoords }) {
@@ -150,6 +171,7 @@ export default function App() {
   const [geoStatus, setGeoStatus] = useState('');
   const [resolvedCoords, setResolvedCoords] = useState(null);
   const [pickerCenter, setPickerCenter] = useState(DEFAULT_CENTER);
+  const [copiedPlan, setCopiedPlan] = useState(false);
   const expirySyncInFlight = useRef(false);
   const syncedExpiredIdsRef = useRef(new Set());
 
@@ -251,6 +273,14 @@ export default function App() {
     [availableBatches]
   );
 
+  const claimedPortions = useMemo(
+    () => claimedBatches.reduce((sum, b) => sum + (Number(b.portions) || 0), 0),
+    [claimedBatches]
+  );
+
+  const savedKg = (claimedPortions * 0.45).toFixed(1);
+  const co2AvoidedKg = (Number(savedKg) * 2.5).toFixed(1);
+
   const visibleBatches = useMemo(() => {
     return activeBatches.filter((b) => {
       const matchesDietary = dietaryFilter === 'ALL' || b.dietary === dietaryFilter;
@@ -275,6 +305,11 @@ export default function App() {
       claimedBatches
         .map((b) => `${b.id}:${b.lng.toFixed(5)},${b.lat.toFixed(5)}`)
         .join(';'),
+    [claimedBatches]
+  );
+
+  const googleMapsUrl = useMemo(
+    () => buildGoogleMapsUrl(claimedBatches),
     [claimedBatches]
   );
 
@@ -317,6 +352,31 @@ export default function App() {
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [claimedRouteKey]);
+
+  const handleCopyPickupPlan = async () => {
+    if (claimedBatches.length === 0) return;
+    const header = `Surplus Food Router — Pickup Plan${
+      volunteerName.trim() ? ` (${volunteerName.trim()})` : ''
+    }`;
+    const summary = routeStats
+      ? `Total: ${routeStats.stops} stops • ${routeStats.distanceKm} km • ~${routeStats.etaMins} min ETA`
+      : `Total: ${claimedBatches.length} stop(s)`;
+    const lines = claimedBatches.map(
+      (b, idx) =>
+        `${idx + 1}. ${b.item} (${b.portions} portions, ${b.dietary}) — ${b.donor} | ${b.address}`
+    );
+    const navLine = claimedBatches.length >= 2 ? `\nGoogle Maps: ${googleMapsUrl}` : '';
+    const text = [header, summary, '', ...lines].join('\n') + navLine;
+
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedPlan(true);
+      setTimeout(() => setCopiedPlan(false), 2000);
+    } catch (err) {
+      console.error('Clipboard copy failed:', err);
+      alert('Could not copy automatically. Copy failed in this browser context.');
+    }
+  };
 
   const handlePickOnMap = async (coords) => {
     setResolvedCoords(coords);
@@ -587,7 +647,7 @@ export default function App() {
               </div>
             </div>
 
-            {/* Live Impact Strip */}
+            {/* Live Impact & CO2 Strip */}
             <div className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-1 gap-4">
               <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
                 <div>
@@ -597,7 +657,9 @@ export default function App() {
                   <p className="mt-1 text-3xl font-bold text-slate-950 tabular-nums">
                     {availableCount}
                   </p>
-                  <p className="text-xs text-slate-500 mt-0.5">Open batches on the map</p>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {totalAvailablePortions} fresh portions open
+                  </p>
                 </div>
                 <div className="w-11 h-11 rounded-xl bg-sky-50 text-sky-700 flex items-center justify-center">
                   <MapPin className="w-5 h-5" />
@@ -607,12 +669,14 @@ export default function App() {
               <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
                 <div>
                   <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                    Portions Ready
+                    Rescued So Far
                   </p>
                   <p className="mt-1 text-3xl font-bold text-emerald-900 tabular-nums">
-                    {totalAvailablePortions}
+                    {claimedPortions} <span className="text-base font-medium text-slate-500">meals</span>
                   </p>
-                  <p className="text-xs text-slate-500 mt-0.5">Fresh meals awaiting pickup</p>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    ~{savedKg} kg food saved across {claimedBatches.length} stop(s)
+                  </p>
                 </div>
                 <div className="w-11 h-11 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center">
                   <Package className="w-5 h-5" />
@@ -622,15 +686,15 @@ export default function App() {
               <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
                 <div>
                   <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                    Claimed Stops
+                    Est. CO₂ Avoided
                   </p>
                   <p className="mt-1 text-3xl font-bold text-amber-600 tabular-nums">
-                    {claimedBatches.length}
+                    {co2AvoidedKg} <span className="text-base font-medium text-slate-500">kg</span>
                   </p>
-                  <p className="text-xs text-slate-500 mt-0.5">Locked for volunteer pickup</p>
+                  <p className="text-xs text-slate-500 mt-0.5">Based on claimed rescue volume</p>
                 </div>
                 <div className="w-11 h-11 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
-                  <Route className="w-5 h-5" />
+                  <Leaf className="w-5 h-5" />
                 </div>
               </div>
             </div>
@@ -646,7 +710,7 @@ export default function App() {
               Live Rescue Board
             </h2>
             <p className="text-sm text-slate-600 mt-1">
-              Claim batches below to lock them and calculate an optimized driving route.
+              Claim batches below to lock them, copy a WhatsApp pickup plan, or launch Google Maps.
             </p>
           </div>
           <div className="flex items-center gap-2 text-xs font-medium text-slate-600">
@@ -720,6 +784,7 @@ export default function App() {
                   ? Math.max(0, new Date(batch.expiresAt).getTime() - nowTick)
                   : 0;
                 const isUrgent = batch.status === 'AVAILABLE' && remainingMs <= 30 * 60 * 1000;
+                const isLarge = Number(batch.portions) >= 40;
                 const isSelected = batch.id === selectedId;
                 const accentBorder =
                   batch.status === 'CLAIMED'
@@ -757,6 +822,21 @@ export default function App() {
                           : formatCountdown(batch.expiresAt, nowTick)}
                       </span>
                     </div>
+
+                    {(isUrgent || isLarge) && (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {isUrgent && (
+                          <span className="text-[11px] font-semibold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full">
+                            Urgent Rescue
+                          </span>
+                        )}
+                        {isLarge && (
+                          <span className="text-[11px] font-semibold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
+                            Large Donation
+                          </span>
+                        )}
+                      </div>
+                    )}
 
                     <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
                       <span className="flex items-center gap-1">
@@ -825,18 +905,46 @@ export default function App() {
 
           {/* Interactive Map */}
           <div className="lg:col-span-7 xl:col-span-8 h-[480px] lg:h-[680px] relative">
-            <div className="absolute top-4 left-1/2 -translate-x-1/2 z-[400] bg-white/95 backdrop-blur-md border border-slate-200 shadow-md rounded-full px-4 py-2 text-xs sm:text-sm flex items-center gap-2.5 max-w-[92%]">
+            <div className="absolute top-4 left-1/2 -translate-x-1/2 z-[400] bg-white/95 backdrop-blur-md border border-slate-200 shadow-md rounded-2xl sm:rounded-full px-4 py-2 text-xs sm:text-sm flex flex-wrap items-center justify-center gap-2.5 max-w-[94%]">
               <Route className="w-4 h-4 text-emerald-800 shrink-0" />
               {claimedBatches.length < 2 ? (
-                <span className="text-slate-600 truncate">
+                <span className="text-slate-600">
                   Claim at least <strong>2 batches</strong> to calculate an OSRM route
                 </span>
               ) : routeStats ? (
-                <span className="text-slate-900 font-medium truncate">
-                  {routeStats.stops} stops • <strong>{routeStats.distanceKm} km</strong> •{' '}
-                  <strong>~{routeStats.etaMins} min</strong> driving ETA
-                  {routeLoading ? ' (updating…)' : ''}
-                </span>
+                <>
+                  <span className="text-slate-900 font-medium">
+                    {routeStats.stops} stops • <strong>{routeStats.distanceKm} km</strong> •{' '}
+                    <strong>~{routeStats.etaMins} min</strong> ETA
+                    {routeLoading ? ' (updating…)' : ''}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleCopyPickupPlan}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold transition cursor-pointer"
+                      title="Copy WhatsApp-ready pickup plan"
+                    >
+                      {copiedPlan ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-700" /> Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" /> Copy Plan
+                        </>
+                      )}
+                    </button>
+                    <a
+                      href={googleMapsUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-900 hover:bg-emerald-800 text-white text-xs font-semibold transition"
+                    >
+                      <Navigation className="w-3.5 h-3.5 text-amber-300" /> Google Maps
+                    </a>
+                  </div>
+                </>
               ) : (
                 <span className="text-slate-600">Calculating OSRM route…</span>
               )}
@@ -912,7 +1020,7 @@ export default function App() {
             {
               step: '03',
               title: 'Auto-Routed Pickup',
-              desc: 'Claim two or more stops and OSRM draws the driving route with live distance and ETA directly on the board.',
+              desc: 'Claim two or more stops to draw the driving route, copy a WhatsApp dispatch list, or open navigation in Google Maps.',
             },
           ].map((item) => (
             <div
