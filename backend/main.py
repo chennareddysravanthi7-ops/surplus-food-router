@@ -76,6 +76,7 @@ class FoodBatch(Base):
     __tablename__ = "food_batches"
 
     id = Column(Integer, primary_key=True, index=True)
+    owner_donor_id = Column(Integer, index=True, nullable=True)
     donor = Column(String, nullable=False)
     item = Column(String, nullable=False)
     portions = Column(Integer, nullable=False)
@@ -85,8 +86,10 @@ class FoodBatch(Base):
     lat = Column(Float, nullable=False)
     lng = Column(Float, nullable=False)
     status = Column(String, default="AVAILABLE")
+    claimed_by_user_id = Column(Integer, index=True, nullable=True)
     claimed_by = Column(String, nullable=True)
     claimed_at = Column(DateTime(timezone=True), nullable=True)
+    delivered_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utc_now)
     expires_at = Column(DateTime(timezone=True), nullable=True)
 
@@ -97,12 +100,18 @@ Base.metadata.create_all(bind=engine)
 def ensure_columns() -> None:
     with engine.begin() as conn:
         cols = [row[1] for row in conn.execute(text("PRAGMA table_info(food_batches)"))]
+        if "owner_donor_id" not in cols:
+            conn.execute(text("ALTER TABLE food_batches ADD COLUMN owner_donor_id INTEGER"))
         if "expires_at" not in cols:
             conn.execute(text("ALTER TABLE food_batches ADD COLUMN expires_at DATETIME"))
+        if "claimed_by_user_id" not in cols:
+            conn.execute(text("ALTER TABLE food_batches ADD COLUMN claimed_by_user_id INTEGER"))
         if "claimed_by" not in cols:
             conn.execute(text("ALTER TABLE food_batches ADD COLUMN claimed_by VARCHAR"))
         if "claimed_at" not in cols:
             conn.execute(text("ALTER TABLE food_batches ADD COLUMN claimed_at DATETIME"))
+        if "delivered_at" not in cols:
+            conn.execute(text("ALTER TABLE food_batches ADD COLUMN delivered_at DATETIME"))
         conn.execute(
             text(
                 """
@@ -162,6 +171,7 @@ class ClaimRequest(BaseModel):
 
 class BatchOut(BaseModel):
     id: int
+    ownerDonorId: Optional[int] = None
     donor: str
     item: str
     portions: int
@@ -173,8 +183,10 @@ class BatchOut(BaseModel):
     lat: float
     lng: float
     status: str
+    claimedByUserId: Optional[int] = None
     claimedBy: Optional[str] = None
     claimedAt: Optional[str] = None
+    deliveredAt: Optional[str] = None
 
 
 app = FastAPI(title="Surplus Food Router API")
@@ -251,9 +263,14 @@ def to_schema(row: FoodBatch) -> BatchOut:
     now = utc_now()
     expires_at = normalize_utc(row.expires_at)
     remaining_seconds = max(0, int((expires_at - now).total_seconds()))
-    mins_left = 0 if row.status == "EXPIRED" else max(0, (remaining_seconds + 59) // 60)
+    mins_left = (
+        0
+        if row.status in ("EXPIRED", "DELIVERED")
+        else max(0, (remaining_seconds + 59) // 60)
+    )
     return BatchOut(
         id=row.id,
+        ownerDonorId=row.owner_donor_id,
         donor=row.donor,
         item=row.item,
         portions=row.portions,
@@ -265,9 +282,19 @@ def to_schema(row: FoodBatch) -> BatchOut:
         lat=row.lat,
         lng=row.lng,
         status=row.status,
+        claimedByUserId=row.claimed_by_user_id,
         claimedBy=row.claimed_by,
         claimedAt=normalize_utc(row.claimed_at).isoformat() if row.claimed_at else None,
+        deliveredAt=normalize_utc(row.delivered_at).isoformat() if row.delivered_at else None,
     )
+
+
+def assert_claim_owner(batch: FoodBatch, current_user: User) -> None:
+    if batch.claimed_by_user_id is None or batch.claimed_by_user_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the volunteer who claimed this batch can modify it",
+        )
 
 
 @app.post("/api/auth/signup", response_model=AuthResponse)
@@ -343,6 +370,7 @@ def create_batch(
     expires_at = utc_now() + timedelta(minutes=mins)
     donor_name = payload.donor.strip() or current_user.name
     batch = FoodBatch(
+        owner_donor_id=current_user.id,
         donor=donor_name,
         item=payload.item,
         portions=payload.portions,
@@ -373,11 +401,14 @@ def claim_batch(
         raise HTTPException(status_code=404, detail="Batch not found")
     if batch.status == "EXPIRED":
         raise HTTPException(status_code=400, detail="Batch has expired and cannot be claimed")
+    if batch.status == "DELIVERED":
+        raise HTTPException(status_code=400, detail="Batch has already been delivered")
     if batch.status == "CLAIMED":
         raise HTTPException(status_code=400, detail="Batch already claimed")
 
     requested_name = (payload.volunteerName or "").strip() if payload else ""
     batch.status = "CLAIMED"
+    batch.claimed_by_user_id = current_user.id
     batch.claimed_by = requested_name or current_user.name
     batch.claimed_at = utc_now()
     db.commit()
@@ -397,6 +428,8 @@ def release_batch(
     if batch.status != "CLAIMED":
         raise HTTPException(status_code=400, detail="Batch is not currently claimed")
 
+    assert_claim_owner(batch, current_user)
+
     expires_at = normalize_utc(batch.expires_at)
     if expires_at <= utc_now():
         db.delete(batch)
@@ -404,8 +437,32 @@ def release_batch(
         raise HTTPException(status_code=410, detail="Batch window expired and was removed")
 
     batch.status = "AVAILABLE"
+    batch.claimed_by_user_id = None
     batch.claimed_by = None
     batch.claimed_at = None
+    db.commit()
+    db.refresh(batch)
+    return to_schema(batch)
+
+
+@app.post("/api/batches/{batch_id}/deliver", response_model=BatchOut)
+def deliver_batch(
+    batch_id: int,
+    current_user: User = Depends(require_volunteer),
+    db: Session = Depends(get_db),
+):
+    batch = db.query(FoodBatch).filter(FoodBatch.id == batch_id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    if batch.status == "DELIVERED":
+        return to_schema(batch)
+    if batch.status != "CLAIMED":
+        raise HTTPException(status_code=400, detail="Only claimed batches can be marked delivered")
+
+    assert_claim_owner(batch, current_user)
+
+    batch.status = "DELIVERED"
+    batch.delivered_at = utc_now()
     db.commit()
     db.refresh(batch)
     return to_schema(batch)
