@@ -30,6 +30,7 @@ import {
   AlertCircle,
   Store,
   Truck,
+  PackageCheck,
 } from 'lucide-react';
 import L from 'leaflet';
 import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
@@ -176,7 +177,7 @@ export default function App() {
 
   // 'login' | 'signup'
   const [authMode, setAuthMode] = useState('login');
-  // 'Donor' | 'Volunteer' — selects which login portal is active
+  // 'Donor' | 'Volunteer'
   const [portalRole, setPortalRole] = useState(() =>
     userSession?.role === 'Donor' ? 'Donor' : 'Volunteer'
   );
@@ -200,7 +201,10 @@ export default function App() {
   const [dietaryFilter, setDietaryFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [volunteerName, setVolunteerName] = useState(
-    () => (userSession?.role === 'Volunteer' ? userSession.name : '') || localStorage.getItem(VOLUNTEER_STORAGE_KEY) || ''
+    () =>
+      (userSession?.role === 'Volunteer' ? userSession.name : '') ||
+      localStorage.getItem(VOLUNTEER_STORAGE_KEY) ||
+      ''
   );
 
   // Donor form & pin picker state
@@ -209,6 +213,7 @@ export default function App() {
   const [resolvedCoords, setResolvedCoords] = useState(null);
   const [pickerCenter, setPickerCenter] = useState(DEFAULT_CENTER);
   const [submittingBatch, setSubmittingBatch] = useState(false);
+  const [deliveringId, setDeliveringId] = useState(null);
   const [copiedPlan, setCopiedPlan] = useState(false);
 
   const expirySyncInFlight = useRef(false);
@@ -328,6 +333,7 @@ export default function App() {
       prev.filter(
         (b) =>
           b.status === 'CLAIMED' ||
+          b.status === 'DELIVERED' ||
           (b.expiresAt && new Date(b.expiresAt).getTime() > nowTick)
       )
     );
@@ -339,6 +345,7 @@ export default function App() {
       batches.filter(
         (b) =>
           b.status === 'CLAIMED' ||
+          b.status === 'DELIVERED' ||
           (b.expiresAt && new Date(b.expiresAt).getTime() > nowTick)
       ),
     [batches, nowTick]
@@ -346,6 +353,11 @@ export default function App() {
 
   const claimedBatches = useMemo(
     () => activeBatches.filter((b) => b.status === 'CLAIMED'),
+    [activeBatches]
+  );
+
+  const deliveredBatches = useMemo(
+    () => activeBatches.filter((b) => b.status === 'DELIVERED'),
     [activeBatches]
   );
 
@@ -361,12 +373,17 @@ export default function App() {
     [availableBatches]
   );
 
-  const claimedPortions = useMemo(
-    () => claimedBatches.reduce((sum, b) => sum + (Number(b.portions) || 0), 0),
-    [claimedBatches]
+  const rescuedBatches = useMemo(
+    () => activeBatches.filter((b) => b.status === 'CLAIMED' || b.status === 'DELIVERED'),
+    [activeBatches]
   );
 
-  const savedKg = (claimedPortions * 0.45).toFixed(1);
+  const rescuedPortions = useMemo(
+    () => rescuedBatches.reduce((sum, b) => sum + (Number(b.portions) || 0), 0),
+    [rescuedBatches]
+  );
+
+  const savedKg = (rescuedPortions * 0.45).toFixed(1);
   const co2AvoidedKg = (Number(savedKg) * 2.5).toFixed(1);
 
   const donorBatches = useMemo(() => {
@@ -572,9 +589,7 @@ export default function App() {
   const handleLookupAddress = async () => {
     const query = formData.address.trim();
     if (!query) {
-      setGeoStatus(
-        'Type a city or street first (e.g., Porur, Chennai), or click the map.'
-      );
+      setGeoStatus('Type a city or street first (e.g., Porur, Chennai), or click the map.');
       return;
     }
     setGeocoding(true);
@@ -660,6 +675,36 @@ export default function App() {
     }
   };
 
+  const handleMarkDelivered = async (id) => {
+    if (!isVolunteerAuthenticated) {
+      openPortalLogin('Volunteer');
+      return;
+    }
+    setDeliveringId(id);
+    try {
+      const res = await fetch(`${API_URL}/${id}/deliver`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${userSession.accessToken}`,
+        },
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        alert(`Delivery update failed (${res.status}): ${text}`);
+        await loadBatches();
+        return;
+      }
+      const updated = await res.json();
+      setBatches((prev) => prev.map((b) => (b.id === id ? updated : b)));
+      setStatusNotice(`Marked "${updated.item}" as DELIVERED.`);
+    } catch (err) {
+      console.error('Failed to mark delivered:', err);
+      alert('Network error marking batch delivered. Is uvicorn running?');
+    } finally {
+      setDeliveringId(null);
+    }
+  };
+
   const handleAddBatch = async (e) => {
     e.preventDefault();
     if (!isDonorAuthenticated) {
@@ -686,9 +731,7 @@ export default function App() {
     }
 
     if (!coords) {
-      alert(
-        'Click the map to drop a pickup pin, or click Locate with a fuller address.'
-      );
+      alert('Click the map to drop a pickup pin, or click Locate with a fuller address.');
       return;
     }
 
@@ -900,9 +943,7 @@ export default function App() {
                   <div className="flex flex-wrap items-center gap-3 pt-1">
                     <button
                       type="button"
-                      onClick={() =>
-                        setActivePage(isDonorAuthenticated ? 'donor' : 'volunteer')
-                      }
+                      onClick={() => setActivePage(isDonorAuthenticated ? 'donor' : 'volunteer')}
                       className="inline-flex items-center gap-2 bg-emerald-900 hover:bg-emerald-800 text-white font-semibold px-6 py-3 rounded-xl shadow-sm transition cursor-pointer"
                     >
                       Open {userSession.role} Hub
@@ -980,11 +1021,11 @@ export default function App() {
                       Rescued So Far
                     </p>
                     <p className="mt-1 text-3xl font-bold text-emerald-900 tabular-nums">
-                      {claimedPortions}{' '}
+                      {rescuedPortions}{' '}
                       <span className="text-base font-medium text-slate-500">meals</span>
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      ~{savedKg} kg food saved across {claimedBatches.length} stop(s)
+                      ~{savedKg} kg saved • {deliveredBatches.length} delivered
                     </p>
                   </div>
                   <div className="w-11 h-11 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center">
@@ -1001,7 +1042,7 @@ export default function App() {
                       {co2AvoidedKg}{' '}
                       <span className="text-base font-medium text-slate-500">kg</span>
                     </p>
-                    <p className="text-xs text-slate-500 mt-0.5">Based on claimed rescue volume</p>
+                    <p className="text-xs text-slate-500 mt-0.5">Based on claimed & delivered meals</p>
                   </div>
                   <div className="w-11 h-11 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
                     <Leaf className="w-5 h-5" />
@@ -1203,7 +1244,7 @@ export default function App() {
                 <h2 className="text-base font-bold text-slate-950">
                   Posted Batches ({donorBatches.length})
                 </h2>
-                <span className="text-xs text-slate-500">Claim status only</span>
+                <span className="text-xs text-slate-500">Live claim & delivery status</span>
               </div>
 
               {donorBatches.length === 0 ? (
@@ -1226,12 +1267,16 @@ export default function App() {
                         </div>
                         <span
                           className={`text-xs font-semibold px-2.5 py-1 rounded-full tabular-nums ${
-                            batch.status === 'CLAIMED'
+                            batch.status === 'DELIVERED'
+                              ? 'bg-emerald-900 text-white'
+                              : batch.status === 'CLAIMED'
                               ? 'bg-emerald-100 text-emerald-800'
                               : 'bg-sky-100 text-sky-800'
                           }`}
                         >
-                          {batch.status === 'CLAIMED'
+                          {batch.status === 'DELIVERED'
+                            ? 'Delivered'
+                            : batch.status === 'CLAIMED'
                             ? 'Claimed'
                             : formatCountdown(batch.expiresAt, nowTick)}
                         </span>
@@ -1239,9 +1284,10 @@ export default function App() {
                       <p className="text-xs text-slate-500 flex items-center gap-1">
                         <MapPin className="w-3.5 h-3.5 shrink-0" /> {batch.address}
                       </p>
-                      {batch.status === 'CLAIMED' && batch.claimedBy && (
+                      {batch.claimedBy && (
                         <p className="text-xs font-medium text-emerald-800">
-                          Pickup assigned to {batch.claimedBy}
+                          {batch.status === 'DELIVERED' ? 'Delivered by' : 'Pickup assigned to'}{' '}
+                          {batch.claimedBy}
                         </p>
                       )}
                     </div>
@@ -1286,14 +1332,17 @@ export default function App() {
                 Claim & Route Orders
               </h1>
               <p className="text-sm text-slate-600 mt-1">
-                Claim available batches to lock them, copy a WhatsApp pickup plan, or launch Google
-                Maps.
+                Claim available batches, mark pickups delivered, copy a WhatsApp plan, or launch
+                Google Maps.
               </p>
             </div>
             <div className="flex items-center gap-2 text-xs font-medium text-slate-600">
               <span className="inline-flex items-center gap-1.5 bg-white border border-slate-200 px-3 py-1.5 rounded-full">
+                <PackageCheck className="w-3.5 h-3.5 text-emerald-700" /> {deliveredBatches.length}{' '}
+                delivered
+              </span>
+              <span className="inline-flex items-center gap-1.5 bg-white border border-slate-200 px-3 py-1.5 rounded-full">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" /> Auto-expires unclaimed
-                batches
               </span>
             </div>
           </div>
@@ -1331,7 +1380,7 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                  {['ALL', 'AVAILABLE', 'CLAIMED'].map((status) => (
+                  {['ALL', 'AVAILABLE', 'CLAIMED', 'DELIVERED'].map((status) => (
                     <button
                       key={status}
                       type="button"
@@ -1350,7 +1399,7 @@ export default function App() {
 
               {visibleBatches.length === 0 ? (
                 <div className="p-8 text-center text-sm text-slate-500 border border-dashed border-slate-300 rounded-2xl bg-white">
-                  No active orders match your filters right now.
+                  No orders match your filters right now.
                 </div>
               ) : (
                 visibleBatches.map((batch) => {
@@ -1360,8 +1409,15 @@ export default function App() {
                   const isUrgent = batch.status === 'AVAILABLE' && remainingMs <= 30 * 60 * 1000;
                   const isLarge = Number(batch.portions) >= 40;
                   const isSelected = batch.id === selectedId;
+                  const isOwner =
+                    batch.claimedByUserId != null &&
+                    userSession?.id != null &&
+                    batch.claimedByUserId === userSession.id;
+
                   const accentBorder =
-                    batch.status === 'CLAIMED'
+                    batch.status === 'DELIVERED'
+                      ? 'border-l-emerald-900'
+                      : batch.status === 'CLAIMED'
                       ? 'border-l-emerald-600'
                       : isUrgent
                       ? 'border-l-amber-500'
@@ -1384,20 +1440,24 @@ export default function App() {
                         </div>
                         <span
                           className={`text-xs font-semibold px-2.5 py-1 rounded-full whitespace-nowrap tabular-nums ${
-                            batch.status === 'CLAIMED'
+                            batch.status === 'DELIVERED'
+                              ? 'bg-emerald-900 text-white'
+                              : batch.status === 'CLAIMED'
                               ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                               : isUrgent
                               ? 'bg-amber-50 text-amber-800 border border-amber-200'
                               : 'bg-sky-50 text-sky-800 border border-sky-200'
                           }`}
                         >
-                          {batch.status === 'CLAIMED'
+                          {batch.status === 'DELIVERED'
+                            ? 'Delivered'
+                            : batch.status === 'CLAIMED'
                             ? 'Claimed'
                             : formatCountdown(batch.expiresAt, nowTick)}
                         </span>
                       </div>
 
-                      {(isUrgent || isLarge) && (
+                      {(isUrgent || isLarge) && batch.status === 'AVAILABLE' && (
                         <div className="mt-2 flex flex-wrap gap-1.5">
                           {isUrgent && (
                             <span className="text-[11px] font-semibold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full">
@@ -1427,24 +1487,34 @@ export default function App() {
                         </span>
                       </div>
 
-                      {batch.status === 'CLAIMED' && batch.claimedBy && (
+                      {batch.claimedBy && (
                         <div className="mt-2.5 text-xs text-emerald-900 bg-emerald-50/80 border border-emerald-200/80 rounded-xl px-3 py-1.5 flex items-center justify-between">
                           <span>
-                            Claimed by <strong>{batch.claimedBy}</strong>
+                            {batch.status === 'DELIVERED' ? 'Delivered by' : 'Claimed by'}{' '}
+                            <strong>{batch.claimedBy}</strong>
                           </span>
-                          {batch.claimedAt && (
+                          {batch.status === 'DELIVERED' && batch.deliveredAt ? (
                             <span className="text-emerald-700/80">
-                              {new Date(batch.claimedAt).toLocaleTimeString([], {
+                              {new Date(batch.deliveredAt).toLocaleTimeString([], {
                                 hour: '2-digit',
                                 minute: '2-digit',
                               })}
                             </span>
+                          ) : (
+                            batch.claimedAt && (
+                              <span className="text-emerald-700/80">
+                                {new Date(batch.claimedAt).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                            )
                           )}
                         </div>
                       )}
 
                       <div className="mt-3.5">
-                        {batch.status === 'AVAILABLE' ? (
+                        {batch.status === 'AVAILABLE' && (
                           <button
                             type="button"
                             onClick={(e) => {
@@ -1455,21 +1525,46 @@ export default function App() {
                           >
                             Claim Pickup Order
                           </button>
-                        ) : (
-                          <div className="flex items-center gap-2">
-                            <div className="flex-1 py-2 px-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-medium flex items-center justify-center gap-1.5">
-                              <CheckCircle2 className="w-4 h-4" /> Locked
-                            </div>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleRelease(batch.id);
-                              }}
-                              className="py-2 px-3 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-sm font-medium transition cursor-pointer"
-                            >
-                              Release
-                            </button>
+                        )}
+
+                        {batch.status === 'CLAIMED' && (
+                          <div className="space-y-2">
+                            {isOwner ? (
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={deliveringId === batch.id}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleMarkDelivered(batch.id);
+                                  }}
+                                  className="flex-1 py-2 px-3 rounded-xl bg-emerald-900 hover:bg-emerald-800 text-white text-sm font-medium transition cursor-pointer disabled:opacity-60 inline-flex items-center justify-center gap-1.5"
+                                >
+                                  <PackageCheck className="w-4 h-4 text-amber-300" />
+                                  {deliveringId === batch.id ? 'Saving…' : 'Mark Delivered'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleRelease(batch.id);
+                                  }}
+                                  className="py-2 px-3 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-sm font-medium transition cursor-pointer"
+                                >
+                                  Release
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="py-2 px-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-medium flex items-center justify-center gap-1.5">
+                                <CheckCircle2 className="w-4 h-4" /> Locked by another volunteer
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {batch.status === 'DELIVERED' && (
+                          <div className="py-2 px-3 rounded-xl bg-emerald-950/5 border border-emerald-200 text-emerald-900 text-sm font-medium flex items-center justify-center gap-1.5">
+                            <PackageCheck className="w-4 h-4 text-emerald-700" /> Completed Delivery
                           </div>
                         )}
                       </div>
@@ -1485,7 +1580,7 @@ export default function App() {
                 <Route className="w-4 h-4 text-emerald-800 shrink-0" />
                 {claimedBatches.length < 2 ? (
                   <span className="text-slate-600">
-                    Claim at least <strong>2 orders</strong> to calculate an OSRM route
+                    Claim at least <strong>2 active orders</strong> to calculate an OSRM route
                   </span>
                 ) : routeStats ? (
                   <>
@@ -1592,12 +1687,12 @@ export default function App() {
               {
                 step: '02',
                 title: 'Volunteer Login → Volunteer Hub',
-                desc: 'Volunteers sign in through the Volunteer Login portal to claim live orders and lock pickups without overlap.',
+                desc: 'Volunteers claim live orders, lock pickups, and mark completed rescues as Delivered.',
               },
               {
                 step: '03',
                 title: 'Multi-Stop OSRM Routing',
-                desc: 'Signed-in volunteers claim two or more stops to draw the driving route, copy a WhatsApp plan, or launch Google Maps.',
+                desc: 'Signed-in volunteers claim two or more active stops to draw the driving route, copy a WhatsApp plan, or launch Google Maps.',
               },
             ].map((item) => (
               <div
@@ -1619,7 +1714,6 @@ export default function App() {
       {activePage === 'login' && (
         <section className="flex-1 flex items-center justify-center px-5 py-14">
           <div className="bg-white rounded-3xl border border-slate-200 shadow-sm max-w-md w-full p-7">
-            {/* Portal Switcher: Donor Login vs Volunteer Login */}
             <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl mb-5 text-xs font-semibold">
               <button
                 type="button"
