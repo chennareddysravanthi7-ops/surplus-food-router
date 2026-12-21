@@ -1,3 +1,6 @@
+[![Backend Tests](https://github.com/chennareddysravanthi7-ops/surplus-food-router/actions/workflows/backend-tests.yml/badge.svg)](https://github.com/chennareddysravanthi7-ops/surplus-food-router/actions/workflows/backend-tests.yml)
+[![Frontend Build](https://github.com/chennareddysravanthi7-ops/surplus-food-router/actions/workflows/frontend-build.yml/badge.svg)](https://github.com/chennareddysravanthi7-ops/surplus-food-router/actions/workflows/frontend-build.yml)
+
 # Surplus Food Router
 
 A full-stack food rescue and pickup logistics board that connects surplus food donors with volunteers using live map pins and multi-stop road routing.
