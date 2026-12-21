@@ -1,0 +1,357 @@
+import { useEffect, useState } from 'react';
+import { MapContainer, TileLayer, Marker, Popup } from 'react-leaflet';
+import { Clock, MapPin, Package, CheckCircle2, Navigation, Utensils, Plus, X } from 'lucide-react';
+import L from 'leaflet';
+import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
+import markerIcon from 'leaflet/dist/images/marker-icon.png';
+import markerShadow from 'leaflet/dist/images/marker-shadow.png';
+
+delete L.Icon.Default.prototype._getIconUrl;
+L.Icon.Default.mergeOptions({
+  iconRetinaUrl: markerIcon2x,
+  iconUrl: markerIcon,
+  shadowUrl: markerShadow,
+});
+
+const API_URL = 'http://127.0.0.1:8000/api/batches';
+
+export default function App() {
+  const [batches, setBatches] = useState([]);
+  const [selectedId, setSelectedId] = useState(null);
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  const [formData, setFormData] = useState({
+    donor: '',
+    item: '',
+    portions: 20,
+    dietary: 'Veg',
+    minsLeft: 60,
+    address: '',
+  });
+
+  useEffect(() => {
+    fetch(API_URL)
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then((data) => {
+        setBatches(data);
+        if (data.length > 0) setSelectedId(data[0].id);
+        setErrorMsg('');
+      })
+      .catch((err) => {
+        console.error('Failed to load batches:', err);
+        setErrorMsg('Cannot load batches from FastAPI (http://127.0.0.1:8000). Check uvicorn.');
+      });
+  }, []);
+
+  const handleClaim = async (id) => {
+    try {
+      const res = await fetch(`${API_URL}/${id}/claim`, { method: 'POST' });
+      if (!res.ok) {
+        const text = await res.text();
+        alert(`Claim failed (${res.status}): ${text}`);
+        return;
+      }
+      const updated = await res.json();
+      setBatches((prev) => prev.map((b) => (b.id === id ? updated : b)));
+    } catch (err) {
+      console.error('Failed to claim batch:', err);
+      alert('Network error claiming batch. Is uvicorn running?');
+    }
+  };
+
+  const handleAddBatch = async (e) => {
+    e.preventDefault();
+    if (!formData.donor.trim() || !formData.item.trim()) return;
+
+    const payload = {
+      donor: formData.donor,
+      item: formData.item,
+      portions: Number(formData.portions),
+      dietary: formData.dietary,
+      minsLeft: Number(formData.minsLeft),
+      address: formData.address || 'Porur, Chennai',
+      lat: 13.037 + (Math.random() - 0.5) * 0.02,
+      lng: 80.17 + (Math.random() - 0.5) * 0.02,
+    };
+
+    try {
+      const res = await fetch(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        alert(`Publish failed (${res.status}): ${text}`);
+        return;
+      }
+      const created = await res.json();
+      setBatches((prev) => [created, ...prev]);
+      setSelectedId(created.id);
+      setFormData({
+        donor: '',
+        item: '',
+        portions: 20,
+        dietary: 'Veg',
+        minsLeft: 60,
+        address: '',
+      });
+      setIsModalOpen(false);
+    } catch (err) {
+      console.error('Failed to add batch:', err);
+      alert('Network error publishing batch. Is uvicorn running?');
+    }
+  };
+
+  const claimedCount = batches.filter((b) => b.status === 'CLAIMED').length;
+  const availableCount = batches.length - claimedCount;
+
+  return (
+    <div className="min-h-screen flex flex-col bg-slate-50">
+      <header className="bg-emerald-700 text-white px-6 py-4 shadow-sm flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <div className="bg-white/15 p-2 rounded-lg">
+            <Utensils className="w-6 h-6" />
+          </div>
+          <div>
+            <h1 className="text-xl font-bold tracking-tight">Surplus Food Router</h1>
+            <p className="text-xs text-emerald-100">Open-Source Live Food Rescue Board</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 text-sm">
+          <span className="bg-emerald-800/70 px-3 py-1.5 rounded-full font-medium hidden sm:inline">
+            {availableCount} Available
+          </span>
+          <span className="bg-white text-emerald-800 px-3 py-1.5 rounded-full font-semibold hidden sm:inline">
+            {claimedCount} Claimed
+          </span>
+          <button
+            onClick={() => setIsModalOpen(true)}
+            className="flex items-center gap-1.5 bg-amber-400 hover:bg-amber-300 text-slate-900 font-semibold px-4 py-2 rounded-lg transition cursor-pointer shadow-sm"
+          >
+            <Plus className="w-4 h-4" /> Post Batch
+          </button>
+        </div>
+      </header>
+
+      {errorMsg && (
+        <div className="bg-red-600 text-white text-sm px-6 py-2.5 font-medium">
+          {errorMsg}
+        </div>
+      )}
+
+      <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-0">
+        <section className="lg:col-span-5 xl:col-span-4 p-4 overflow-y-auto max-h-[calc(100vh-72px)] space-y-3 border-r border-slate-200 bg-white">
+          <div className="flex items-center justify-between mb-2">
+            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500">
+              Nearby Active Batches
+            </h2>
+            <span className="text-xs text-emerald-600 flex items-center gap-1 font-medium">
+              <Navigation className="w-3.5 h-3.5" /> Live API
+            </span>
+          </div>
+
+          {batches.map((batch) => {
+            const isUrgent = batch.minsLeft <= 30 && batch.status === 'AVAILABLE';
+            const isSelected = batch.id === selectedId;
+
+            return (
+              <div
+                key={batch.id}
+                onClick={() => setSelectedId(batch.id)}
+                className={`p-4 rounded-xl border transition cursor-pointer ${
+                  isSelected
+                    ? 'border-emerald-500 ring-2 ring-emerald-100 bg-emerald-50/30'
+                    : 'border-slate-200 hover:border-slate-300 bg-white'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h3 className="font-semibold text-slate-900">{batch.item}</h3>
+                    <p className="text-sm text-slate-600">{batch.donor}</p>
+                  </div>
+                  <span
+                    className={`text-xs font-semibold px-2.5 py-1 rounded-full whitespace-nowrap ${
+                      batch.status === 'CLAIMED'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : isUrgent
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-sky-100 text-sky-800'
+                    }`}
+                  >
+                    {batch.status === 'CLAIMED' ? 'Claimed' : `${batch.minsLeft}m left`}
+                  </span>
+                </div>
+
+                <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                  <span className="flex items-center gap-1">
+                    <Package className="w-3.5 h-3.5 text-slate-400" />
+                    {batch.portions} portions
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <Clock className="w-3.5 h-3.5 text-slate-400" />
+                    {batch.dietary}
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <MapPin className="w-3.5 h-3.5 text-slate-400" />
+                    {batch.address}
+                  </span>
+                </div>
+
+                <div className="mt-4">
+                  {batch.status === 'AVAILABLE' ? (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleClaim(batch.id);
+                      }}
+                      className="w-full py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium transition cursor-pointer"
+                    >
+                      Claim Pickup Batch
+                    </button>
+                  ) : (
+                    <div className="w-full py-2 px-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-medium flex items-center justify-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4" /> Locked for Pickup
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </section>
+
+        <section className="lg:col-span-7 xl:col-span-8 h-[450px] lg:h-[calc(100vh-72px)] relative">
+          <MapContainer
+            center={[13.037, 80.17]}
+            zoom={14}
+            scrollWheelZoom={true}
+            className="h-full w-full"
+          >
+            <TileLayer
+              attribution='&copy; OpenStreetMap contributors'
+              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+            />
+            {batches.map((batch) => (
+              <Marker key={batch.id} position={[batch.lat, batch.lng]}>
+                <Popup>
+                  <div className="text-sm">
+                    <p className="font-semibold text-slate-900">{batch.item}</p>
+                    <p className="text-slate-600">{batch.donor}</p>
+                    <p className="mt-1 text-xs font-medium text-emerald-700">
+                      {batch.portions} portions • {batch.status}
+                    </p>
+                  </div>
+                </Popup>
+              </Marker>
+            ))}
+          </MapContainer>
+        </section>
+      </main>
+
+      {isModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-xl max-w-md w-full p-6">
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-lg font-bold text-slate-900">Post Surplus Food Batch</h2>
+              <button
+                onClick={() => setIsModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAddBatch} className="space-y-3.5 text-sm">
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Donor Name</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g., Annapoorna Bakery"
+                  value={formData.donor}
+                  onChange={(e) => setFormData({ ...formData, donor: e.target.value })}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Food Description</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g., 15 boxes of veg biryani"
+                  value={formData.item}
+                  onChange={(e) => setFormData({ ...formData, item: e.target.value })}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Portions</label>
+                  <input
+                    type="number"
+                    min="1"
+                    required
+                    value={formData.portions}
+                    onChange={(e) => setFormData({ ...formData, portions: e.target.value })}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Dietary Tag</label>
+                  <select
+                    value={formData.dietary}
+                    onChange={(e) => setFormData({ ...formData, dietary: e.target.value })}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
+                  >
+                    <option value="Veg">Veg</option>
+                    <option value="Non-Veg">Non-Veg</option>
+                    <option value="Mixed">Mixed</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Valid For (mins)</label>
+                  <input
+                    type="number"
+                    min="10"
+                    max="480"
+                    required
+                    value={formData.minsLeft}
+                    onChange={(e) => setFormData({ ...formData, minsLeft: e.target.value })}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Area / Address</label>
+                  <input
+                    type="text"
+                    placeholder="e.g., Porur Junction"
+                    value={formData.address}
+                    onChange={(e) => setFormData({ ...formData, address: e.target.value })}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                className="w-full mt-2 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg transition cursor-pointer"
+              >
+                Publish Batch to Map
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
