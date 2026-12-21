@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
-import { MapContainer, TileLayer, Marker, Popup } from 'react-leaflet';
-import { Clock, MapPin, Package, CheckCircle2, Navigation, Utensils, Plus, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { MapContainer, TileLayer, Marker, Popup, Polyline } from 'react-leaflet';
+import { Clock, MapPin, Package, CheckCircle2, Navigation, Utensils, Plus, X, Route } from 'lucide-react';
 import L from 'leaflet';
 import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
 import markerIcon from 'leaflet/dist/images/marker-icon.png';
@@ -20,6 +20,9 @@ export default function App() {
   const [selectedId, setSelectedId] = useState(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [routeCoords, setRouteCoords] = useState([]);
+  const [routeStats, setRouteStats] = useState(null);
+  const [routeLoading, setRouteLoading] = useState(false);
 
   const [formData, setFormData] = useState({
     donor: '',
@@ -47,6 +50,54 @@ export default function App() {
       });
   }, []);
 
+  const claimedBatches = useMemo(
+    () => batches.filter((b) => b.status === 'CLAIMED'),
+    [batches]
+  );
+
+  useEffect(() => {
+    if (claimedBatches.length < 2) {
+      setRouteCoords([]);
+      setRouteStats(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    const coordsParam = claimedBatches
+      .map((b) => `${b.lng},${b.lat}`)
+      .join(';');
+
+    const url = `https://router.project-osrm.org/route/v1/driving/${coordsParam}?overview=full&geometries=geojson`;
+
+    setRouteLoading(true);
+    fetch(url, { signal: controller.signal })
+      .then((res) => {
+        if (!res.ok) throw new Error(`OSRM HTTP ${res.status}`);
+        return res.json();
+      })
+      .then((data) => {
+        const route = data.routes?.[0];
+        if (!route) return;
+        const positions = route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
+        setRouteCoords(positions);
+        setRouteStats({
+          stops: claimedBatches.length,
+          distanceKm: (route.distance / 1000).toFixed(1),
+          etaMins: Math.max(1, Math.round(route.duration / 60)),
+        });
+      })
+      .catch((err) => {
+        if (err.name !== 'AbortError') {
+          console.error('OSRM routing error:', err);
+          setRouteCoords([]);
+          setRouteStats(null);
+        }
+      })
+      .finally(() => setRouteLoading(false));
+
+    return () => controller.abort();
+  }, [claimedBatches]);
+
   const handleClaim = async (id) => {
     try {
       const res = await fetch(`${API_URL}/${id}/claim`, { method: 'POST' });
@@ -60,6 +111,22 @@ export default function App() {
     } catch (err) {
       console.error('Failed to claim batch:', err);
       alert('Network error claiming batch. Is uvicorn running?');
+    }
+  };
+
+  const handleRelease = async (id) => {
+    try {
+      const res = await fetch(`${API_URL}/${id}/release`, { method: 'POST' });
+      if (!res.ok) {
+        const text = await res.text();
+        alert(`Release failed (${res.status}): ${text}`);
+        return;
+      }
+      const updated = await res.json();
+      setBatches((prev) => prev.map((b) => (b.id === id ? updated : b)));
+    } catch (err) {
+      console.error('Failed to release batch:', err);
+      alert('Network error releasing batch. Is uvicorn running?');
     }
   };
 
@@ -107,8 +174,7 @@ export default function App() {
     }
   };
 
-  const claimedCount = batches.filter((b) => b.status === 'CLAIMED').length;
-  const availableCount = batches.length - claimedCount;
+  const availableCount = batches.length - claimedBatches.length;
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50">
@@ -128,7 +194,7 @@ export default function App() {
             {availableCount} Available
           </span>
           <span className="bg-white text-emerald-800 px-3 py-1.5 rounded-full font-semibold hidden sm:inline">
-            {claimedCount} Claimed
+            {claimedBatches.length} Claimed
           </span>
           <button
             onClick={() => setIsModalOpen(true)}
@@ -215,8 +281,19 @@ export default function App() {
                       Claim Pickup Batch
                     </button>
                   ) : (
-                    <div className="w-full py-2 px-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-medium flex items-center justify-center gap-1.5">
-                      <CheckCircle2 className="w-4 h-4" /> Locked for Pickup
+                    <div className="flex items-center gap-2">
+                      <div className="flex-1 py-2 px-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-medium flex items-center justify-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4" /> Locked
+                      </div>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleRelease(batch.id);
+                        }}
+                        className="py-2 px-3 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 text-sm font-medium transition cursor-pointer"
+                      >
+                        Release Claim
+                      </button>
                     </div>
                   )}
                 </div>
@@ -226,6 +303,24 @@ export default function App() {
         </section>
 
         <section className="lg:col-span-7 xl:col-span-8 h-[450px] lg:h-[calc(100vh-72px)] relative">
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[400] bg-white/95 backdrop-blur border border-slate-200 shadow-md rounded-full px-4 py-2 text-xs sm:text-sm flex items-center gap-3">
+            <Route className="w-4 h-4 text-emerald-700 shrink-0" />
+            {claimedBatches.length < 2 ? (
+              <span className="text-slate-600">
+                Claim at least <strong>2 batches</strong> to calculate an OSRM pickup route
+              </span>
+            ) : routeLoading ? (
+              <span className="text-slate-600">Calculating OSRM route…</span>
+            ) : routeStats ? (
+              <span className="text-slate-900 font-medium">
+                {routeStats.stops} stops • <strong>{routeStats.distanceKm} km</strong> •{' '}
+                <strong>~{routeStats.etaMins} min</strong> driving ETA
+              </span>
+            ) : (
+              <span className="text-amber-700">Route unavailable right now</span>
+            )}
+          </div>
+
           <MapContainer
             center={[13.037, 80.17]}
             zoom={14}
@@ -236,6 +331,12 @@ export default function App() {
               attribution='&copy; OpenStreetMap contributors'
               url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
             />
+            {routeCoords.length > 1 && (
+              <Polyline
+                positions={routeCoords}
+                pathOptions={{ color: '#047857', weight: 5, opacity: 0.85 }}
+              />
+            )}
             {batches.map((batch) => (
               <Marker key={batch.id} position={[batch.lat, batch.lng]}>
                 <Popup>

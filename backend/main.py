@@ -166,3 +166,16 @@ def claim_batch(batch_id: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(batch)
     return to_schema(batch)
+
+
+@app.post("/api/batches/{batch_id}/release", response_model=BatchOut)
+def release_batch(batch_id: int, db: Session = Depends(get_db)):
+    batch = db.query(FoodBatch).filter(FoodBatch.id == batch_id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    if batch.status != "CLAIMED":
+        raise HTTPException(status_code=400, detail="Batch is not currently claimed")
+    batch.status = "AVAILABLE"
+    db.commit()
+    db.refresh(batch)
+    return to_schema(batch)
