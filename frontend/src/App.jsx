@@ -15,18 +15,21 @@ import {
   CheckCircle2,
   Utensils,
   Plus,
-  X,
   Route,
   UserCheck,
   Search,
-  ArrowDown,
+  ArrowRight,
   ShieldCheck,
   Sparkles,
-  ExternalLink,
   Copy,
   Check,
   Navigation,
   Leaf,
+  LogIn,
+  LogOut,
+  AlertCircle,
+  Store,
+  Truck,
 } from 'lucide-react';
 import L from 'leaflet';
 import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
@@ -41,7 +44,9 @@ L.Icon.Default.mergeOptions({
 });
 
 const API_URL = 'http://127.0.0.1:8000/api/batches';
+const AUTH_API_URL = 'http://127.0.0.1:8000/api/auth';
 const VOLUNTEER_STORAGE_KEY = 'surplus_router_volunteer_name';
+const AUTH_STORAGE_KEY = 'surplus_router_user_session';
 const DEFAULT_CENTER = [13.037, 80.17];
 
 function formatCountdown(expiresAt, nowMs = Date.now()) {
@@ -154,9 +159,39 @@ function PickerCenterSync({ center }) {
 }
 
 export default function App() {
+  const [userSession, setUserSession] = useState(() => {
+    try {
+      const raw = localStorage.getItem(AUTH_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const [activePage, setActivePage] = useState(() => {
+    if (userSession?.role === 'Donor') return 'donor';
+    if (userSession?.role === 'Volunteer') return 'volunteer';
+    return 'home';
+  });
+
+  // 'login' | 'signup'
+  const [authMode, setAuthMode] = useState('login');
+  // 'Donor' | 'Volunteer' — selects which login portal is active
+  const [portalRole, setPortalRole] = useState(() =>
+    userSession?.role === 'Donor' ? 'Donor' : 'Volunteer'
+  );
+  const [authError, setAuthError] = useState('');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+
+  const [loginForm, setLoginForm] = useState({
+    name: userSession?.name || '',
+    email: userSession?.email || '',
+    password: '',
+  });
+
   const [batches, setBatches] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
-  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [statusNotice, setStatusNotice] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [routeCoords, setRouteCoords] = useState([]);
   const [routeStats, setRouteStats] = useState(null);
@@ -165,24 +200,38 @@ export default function App() {
   const [dietaryFilter, setDietaryFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [volunteerName, setVolunteerName] = useState(
-    () => localStorage.getItem(VOLUNTEER_STORAGE_KEY) || ''
+    () => (userSession?.role === 'Volunteer' ? userSession.name : '') || localStorage.getItem(VOLUNTEER_STORAGE_KEY) || ''
   );
+
+  // Donor form & pin picker state
   const [geocoding, setGeocoding] = useState(false);
   const [geoStatus, setGeoStatus] = useState('');
   const [resolvedCoords, setResolvedCoords] = useState(null);
   const [pickerCenter, setPickerCenter] = useState(DEFAULT_CENTER);
+  const [submittingBatch, setSubmittingBatch] = useState(false);
   const [copiedPlan, setCopiedPlan] = useState(false);
+
   const expirySyncInFlight = useRef(false);
   const syncedExpiredIdsRef = useRef(new Set());
 
   const [formData, setFormData] = useState({
-    donor: '',
+    donor: userSession?.role === 'Donor' ? userSession.name : '',
     item: '',
     portions: 20,
     dietary: 'Veg',
     minsLeft: 60,
     address: '',
   });
+
+  const isDonorAuthenticated = userSession?.role === 'Donor';
+  const isVolunteerAuthenticated = userSession?.role === 'Volunteer';
+
+  const openPortalLogin = useCallback((role) => {
+    setPortalRole(role);
+    setAuthMode('login');
+    setAuthError('');
+    setActivePage('login');
+  }, []);
 
   const loadBatches = useCallback(async () => {
     const res = await fetch(API_URL);
@@ -202,6 +251,45 @@ export default function App() {
       setErrorMsg('Cannot load batches from FastAPI (http://127.0.0.1:8000). Check uvicorn.');
     });
   }, [loadBatches]);
+
+  useEffect(() => {
+    if (!userSession?.accessToken) return;
+    let cancelled = false;
+
+    fetch(`${AUTH_API_URL}/me`, {
+      headers: { Authorization: `Bearer ${userSession.accessToken}` },
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          if (res.status === 401 && !cancelled) {
+            setUserSession(null);
+            localStorage.removeItem(AUTH_STORAGE_KEY);
+            setActivePage('login');
+          }
+          return null;
+        }
+        return res.json();
+      })
+      .then((me) => {
+        if (!me || cancelled) return;
+        const refreshed = { ...userSession, ...me };
+        setUserSession(refreshed);
+        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(refreshed));
+        setPortalRole(me.role === 'Donor' ? 'Donor' : 'Volunteer');
+        if (me.role === 'Volunteer') {
+          setVolunteerName((prev) => prev || me.name);
+        } else if (me.role === 'Donor') {
+          setFormData((prev) => ({ ...prev, donor: prev.donor || me.name }));
+        }
+      })
+      .catch((err) => {
+        console.error('Session verification failed:', err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [userSession?.accessToken]);
 
   useEffect(() => {
     localStorage.setItem(VOLUNTEER_STORAGE_KEY, volunteerName);
@@ -281,6 +369,17 @@ export default function App() {
   const savedKg = (claimedPortions * 0.45).toFixed(1);
   const co2AvoidedKg = (Number(savedKg) * 2.5).toFixed(1);
 
+  const donorBatches = useMemo(() => {
+    const activeDonor = (formData.donor || (isDonorAuthenticated ? userSession.name : ''))
+      .trim()
+      .toLowerCase();
+    if (!activeDonor) return activeBatches;
+    const mine = activeBatches.filter(
+      (b) => (b.donor || '').trim().toLowerCase() === activeDonor
+    );
+    return mine.length > 0 ? mine : activeBatches;
+  }, [activeBatches, formData.donor, isDonorAuthenticated, userSession]);
+
   const visibleBatches = useMemo(() => {
     return activeBatches.filter((b) => {
       const matchesDietary = dietaryFilter === 'ALL' || b.dietary === dietaryFilter;
@@ -308,13 +407,10 @@ export default function App() {
     [claimedBatches]
   );
 
-  const googleMapsUrl = useMemo(
-    () => buildGoogleMapsUrl(claimedBatches),
-    [claimedBatches]
-  );
+  const googleMapsUrl = useMemo(() => buildGoogleMapsUrl(claimedBatches), [claimedBatches]);
 
   useEffect(() => {
-    if (claimedBatches.length < 2) {
+    if (!isVolunteerAuthenticated || claimedBatches.length < 2) {
       setRouteCoords([]);
       setRouteStats(null);
       setRouteLoading(false);
@@ -351,13 +447,87 @@ export default function App() {
 
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [claimedRouteKey]);
+  }, [isVolunteerAuthenticated, claimedRouteKey]);
+
+  const handleAuthSubmit = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthSubmitting(true);
+
+    const endpoint = authMode === 'signup' ? `${AUTH_API_URL}/signup` : `${AUTH_API_URL}/login`;
+    const body =
+      authMode === 'signup'
+        ? {
+            name: loginForm.name.trim(),
+            email: loginForm.email.trim(),
+            password: loginForm.password,
+            role: portalRole,
+          }
+        : {
+            email: loginForm.email.trim(),
+            password: loginForm.password,
+          };
+
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(data.detail || `Authentication failed (${res.status})`);
+        return;
+      }
+
+      if (authMode === 'login' && data.user?.role !== portalRole) {
+        setAuthError(
+          `This account is registered as a ${data.user.role}. Please use the ${data.user.role} Login portal.`
+        );
+        return;
+      }
+
+      const session = {
+        ...data.user,
+        accessToken: data.accessToken,
+      };
+      setUserSession(session);
+      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
+      setLoginForm((prev) => ({ ...prev, password: '' }));
+
+      if (session.role === 'Donor') {
+        setFormData((prev) => ({ ...prev, donor: prev.donor || session.name }));
+        setActivePage('donor');
+        setStatusNotice(`Signed in to Donor Hub as ${session.name}.`);
+      } else {
+        setVolunteerName(session.name);
+        setActivePage('volunteer');
+        setStatusNotice(`Signed in to Volunteer Hub as ${session.name}.`);
+      }
+    } catch (err) {
+      console.error('Auth request failed:', err);
+      setAuthError('Cannot reach auth server. Is uvicorn running on port 8000?');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleLogout = () => {
+    const previousRole = userSession?.role || 'Volunteer';
+    setUserSession(null);
+    localStorage.removeItem(AUTH_STORAGE_KEY);
+    setAuthError('');
+    setLoginForm((prev) => ({ ...prev, password: '' }));
+    setAuthMode('login');
+    setPortalRole(previousRole === 'Donor' ? 'Donor' : 'Volunteer');
+    setActivePage('login');
+    setStatusNotice('');
+  };
 
   const handleCopyPickupPlan = async () => {
-    if (claimedBatches.length === 0) return;
-    const header = `Surplus Food Router — Pickup Plan${
-      volunteerName.trim() ? ` (${volunteerName.trim()})` : ''
-    }`;
+    if (!isVolunteerAuthenticated || claimedBatches.length === 0) return;
+    const activeName = (volunteerName || userSession?.name || '').trim();
+    const header = `Surplus Food Router — Pickup Plan${activeName ? ` (${activeName})` : ''}`;
     const summary = routeStats
       ? `Total: ${routeStats.stops} stops • ${routeStats.distanceKm} km • ~${routeStats.etaMins} min ETA`
       : `Total: ${claimedBatches.length} stop(s)`;
@@ -374,7 +544,7 @@ export default function App() {
       setTimeout(() => setCopiedPlan(false), 2000);
     } catch (err) {
       console.error('Clipboard copy failed:', err);
-      alert('Could not copy automatically. Copy failed in this browser context.');
+      alert('Could not copy automatically.');
     }
   };
 
@@ -403,7 +573,7 @@ export default function App() {
     const query = formData.address.trim();
     if (!query) {
       setGeoStatus(
-        'Type a city or street first (e.g., Gachibowli, Hyderabad), or click the map.'
+        'Type a city or street first (e.g., Porur, Chennai), or click the map.'
       );
       return;
     }
@@ -430,15 +600,18 @@ export default function App() {
   };
 
   const handleClaim = async (id) => {
-    const trimmed = volunteerName.trim();
-    if (!trimmed) {
-      alert('Enter your volunteer name first so the claim can be tracked.');
+    if (!isVolunteerAuthenticated) {
+      openPortalLogin('Volunteer');
       return;
     }
+    const trimmed = (volunteerName || userSession.name || '').trim();
     try {
       const res = await fetch(`${API_URL}/${id}/claim`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${userSession.accessToken}`,
+        },
         body: JSON.stringify({ volunteerName: trimmed }),
       });
       if (!res.ok) {
@@ -449,6 +622,7 @@ export default function App() {
       }
       const updated = await res.json();
       setBatches((prev) => prev.map((b) => (b.id === id ? updated : b)));
+      setStatusNotice(`Claimed "${updated.item}" for ${trimmed}.`);
     } catch (err) {
       console.error('Failed to claim batch:', err);
       alert('Network error claiming batch. Is uvicorn running?');
@@ -456,8 +630,17 @@ export default function App() {
   };
 
   const handleRelease = async (id) => {
+    if (!isVolunteerAuthenticated) {
+      openPortalLogin('Volunteer');
+      return;
+    }
     try {
-      const res = await fetch(`${API_URL}/${id}/release`, { method: 'POST' });
+      const res = await fetch(`${API_URL}/${id}/release`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${userSession.accessToken}`,
+        },
+      });
       if (res.status === 410) {
         setBatches((prev) => prev.filter((b) => b.id !== id));
         return;
@@ -470,6 +653,7 @@ export default function App() {
       }
       const updated = await res.json();
       setBatches((prev) => prev.map((b) => (b.id === id ? updated : b)));
+      setStatusNotice(`Released "${updated.item}" back to available.`);
     } catch (err) {
       console.error('Failed to release batch:', err);
       alert('Network error releasing batch. Is uvicorn running?');
@@ -478,6 +662,10 @@ export default function App() {
 
   const handleAddBatch = async (e) => {
     e.preventDefault();
+    if (!isDonorAuthenticated) {
+      openPortalLogin('Donor');
+      return;
+    }
     if (!formData.donor.trim() || !formData.item.trim()) return;
 
     const addressQuery = formData.address.trim();
@@ -499,7 +687,7 @@ export default function App() {
 
     if (!coords) {
       alert(
-        'Click the map to drop a pickup pin, or click the search icon with a fuller address.'
+        'Click the map to drop a pickup pin, or click Locate with a fuller address.'
       );
       return;
     }
@@ -515,10 +703,14 @@ export default function App() {
       lng: coords.lng,
     };
 
+    setSubmittingBatch(true);
     try {
       const res = await fetch(API_URL, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${userSession.accessToken}`,
+        },
         body: JSON.stringify(payload),
       });
       if (!res.ok) {
@@ -529,36 +721,35 @@ export default function App() {
       const created = await res.json();
       setBatches((prev) => [created, ...prev]);
       setSelectedId(created.id);
-      setFormData({
-        donor: '',
+      setFormData((prev) => ({
+        donor: prev.donor,
         item: '',
         portions: 20,
         dietary: 'Veg',
         minsLeft: 60,
         address: '',
-      });
+      }));
       setResolvedCoords(null);
       setGeoStatus('');
-      setIsModalOpen(false);
+      setStatusNotice(`Published "${created.item}" for volunteers to claim.`);
     } catch (err) {
       console.error('Failed to add batch:', err);
       alert('Network error publishing batch. Is uvicorn running?');
+    } finally {
+      setSubmittingBatch(false);
     }
-  };
-
-  const openModal = () => {
-    setResolvedCoords(null);
-    setGeoStatus('');
-    setPickerCenter(mapCenter);
-    setIsModalOpen(true);
   };
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF9F6] text-slate-900">
-      {/* Sticky Glass Navigation Bar */}
+      {/* Sticky Glass Navigation Bar — strictly role-gated */}
       <header className="sticky top-0 z-40 bg-white/85 backdrop-blur-md border-b border-slate-200/80">
         <div className="max-w-7xl mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-4">
-          <a href="#top" className="flex items-center gap-2.5 group">
+          <button
+            type="button"
+            onClick={() => setActivePage('home')}
+            className="flex items-center gap-2.5 cursor-pointer text-left"
+          >
             <div className="w-9 h-9 rounded-xl bg-emerald-900 text-amber-300 flex items-center justify-center shadow-sm">
               <Utensils className="w-4 h-4" />
             </div>
@@ -567,39 +758,100 @@ export default function App() {
                 Surplus Food Router
               </span>
               <span className="hidden sm:block text-[11px] text-slate-500 font-medium">
-                Live Community Rescue Network
+                {isDonorAuthenticated
+                  ? 'Donor Portal'
+                  : isVolunteerAuthenticated
+                  ? 'Volunteer Portal'
+                  : 'Separate Donor & Volunteer Portals'}
               </span>
             </div>
-          </a>
+          </button>
 
-          <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600">
-            <a href="#live-board" className="hover:text-emerald-900 transition">
-              Live Board
-            </a>
-            <a href="#how-it-works" className="hover:text-emerald-900 transition">
-              How It Works
-            </a>
-            <a
-              href="https://github.com/chennareddysravanthi7-ops/surplus-food-router"
-              target="_blank"
-              rel="noreferrer"
-              className="hover:text-emerald-900 transition flex items-center gap-1.5"
+          <nav className="flex items-center gap-1 sm:gap-1.5 text-sm font-medium">
+            <button
+              type="button"
+              onClick={() => setActivePage('home')}
+              className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                activePage === 'home'
+                  ? 'bg-emerald-50 text-emerald-900 font-semibold'
+                  : 'text-slate-600 hover:text-emerald-900 hover:bg-slate-100/70'
+              }`}
             >
-              <ExternalLink className="w-4 h-4" /> GitHub
-            </a>
+              Home
+            </button>
+
+            {isDonorAuthenticated && (
+              <button
+                type="button"
+                onClick={() => setActivePage('donor')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                  activePage === 'donor'
+                    ? 'bg-amber-100/90 text-amber-950 font-semibold'
+                    : 'text-slate-600 hover:text-amber-900 hover:bg-slate-100/70'
+                }`}
+              >
+                <Store className="w-3.5 h-3.5" /> Donor Hub
+              </button>
+            )}
+
+            {isVolunteerAuthenticated && (
+              <button
+                type="button"
+                onClick={() => setActivePage('volunteer')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                  activePage === 'volunteer'
+                    ? 'bg-emerald-50 text-emerald-900 font-semibold'
+                    : 'text-slate-600 hover:text-emerald-900 hover:bg-slate-100/70'
+                }`}
+              >
+                <Truck className="w-3.5 h-3.5" /> Volunteer Hub
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setActivePage('guide')}
+              className={`hidden md:inline-flex px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                activePage === 'guide'
+                  ? 'bg-emerald-50 text-emerald-900 font-semibold'
+                  : 'text-slate-600 hover:text-emerald-900 hover:bg-slate-100/70'
+              }`}
+            >
+              How It Works
+            </button>
           </nav>
 
-          <div className="flex items-center gap-3">
-            <span className="hidden sm:inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200/70 px-3 py-1.5 rounded-full">
-              <span className="w-2 h-2 rounded-full bg-emerald-500" />
-              Live API
-            </span>
-            <button
-              onClick={openModal}
-              className="inline-flex items-center gap-1.5 bg-emerald-900 hover:bg-emerald-800 text-white text-sm font-semibold px-4 py-2 rounded-xl shadow-sm transition cursor-pointer"
-            >
-              <Plus className="w-4 h-4 text-amber-300" /> Post Batch
-            </button>
+          <div className="flex items-center gap-2">
+            {userSession ? (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-slate-700 hover:text-slate-950 bg-slate-100 hover:bg-slate-200 px-3 py-2 rounded-xl transition cursor-pointer"
+                title={`Signed in as ${userSession.name} (${userSession.role})`}
+              >
+                <LogOut className="w-4 h-4" />
+                <span className="hidden sm:inline">
+                  {userSession.name} ({userSession.role})
+                </span>
+              </button>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => openPortalLogin('Donor')}
+                  className="inline-flex items-center gap-1 text-xs sm:text-sm font-semibold text-amber-950 bg-amber-100 hover:bg-amber-200 border border-amber-300 px-3 py-2 rounded-xl transition cursor-pointer"
+                >
+                  <Store className="w-3.5 h-3.5" /> Donor Login
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openPortalLogin('Volunteer')}
+                  className="inline-flex items-center gap-1 text-xs sm:text-sm font-semibold text-white bg-emerald-900 hover:bg-emerald-800 px-3 py-2 rounded-xl transition cursor-pointer"
+                >
+                  <Truck className="w-3.5 h-3.5 text-amber-300" /> Volunteer Login
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </header>
@@ -610,432 +862,924 @@ export default function App() {
         </div>
       )}
 
-      {/* Editorial Hero Section */}
-      <section id="top" className="relative overflow-hidden border-b border-slate-200/80 bg-[#FAF9F6]">
-        <div className="max-w-7xl mx-auto px-5 sm:px-8 pt-12 pb-14 lg:pt-16 lg:pb-16">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
-            <div className="lg:col-span-7 space-y-6">
-              <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-900 bg-amber-100/80 border border-amber-200 px-3 py-1 rounded-full">
-                <Sparkles className="w-3.5 h-3.5 text-amber-600" />
-                Zero-Waste Civic Tech • Open Source
-              </div>
-
-              <h1 className="text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight text-slate-950 leading-[1.08]">
-                Rescue surplus meals before the clock runs out.
-              </h1>
-
-              <p className="text-base sm:text-lg text-slate-600 max-w-2xl leading-relaxed">
-                Connecting local bakeries, hostels, and event halls with volunteers in real time.
-                Every unclaimed batch auto-expires on schedule, and multiple claimed pickups
-                generate an instant OSRM driving route.
-              </p>
-
-              <div className="flex flex-wrap items-center gap-3 pt-1">
-                <a
-                  href="#live-board"
-                  className="inline-flex items-center gap-2 bg-emerald-900 hover:bg-emerald-800 text-white font-semibold px-6 py-3 rounded-xl shadow-sm transition"
-                >
-                  Browse Live Batches
-                  <ArrowDown className="w-4 h-4 text-amber-300" />
-                </a>
-                <button
-                  onClick={openModal}
-                  className="inline-flex items-center gap-2 bg-white hover:bg-slate-50 text-slate-900 border border-slate-300 font-semibold px-6 py-3 rounded-xl shadow-sm transition cursor-pointer"
-                >
-                  Post Surplus Food
-                </button>
-              </div>
-            </div>
-
-            {/* Live Impact & CO2 Strip */}
-            <div className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-1 gap-4">
-              <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
-                <div>
-                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                    Active Available
-                  </p>
-                  <p className="mt-1 text-3xl font-bold text-slate-950 tabular-nums">
-                    {availableCount}
-                  </p>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    {totalAvailablePortions} fresh portions open
-                  </p>
-                </div>
-                <div className="w-11 h-11 rounded-xl bg-sky-50 text-sky-700 flex items-center justify-center">
-                  <MapPin className="w-5 h-5" />
-                </div>
-              </div>
-
-              <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
-                <div>
-                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                    Rescued So Far
-                  </p>
-                  <p className="mt-1 text-3xl font-bold text-emerald-900 tabular-nums">
-                    {claimedPortions} <span className="text-base font-medium text-slate-500">meals</span>
-                  </p>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    ~{savedKg} kg food saved across {claimedBatches.length} stop(s)
-                  </p>
-                </div>
-                <div className="w-11 h-11 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center">
-                  <Package className="w-5 h-5" />
-                </div>
-              </div>
-
-              <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
-                <div>
-                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                    Est. CO₂ Avoided
-                  </p>
-                  <p className="mt-1 text-3xl font-bold text-amber-600 tabular-nums">
-                    {co2AvoidedKg} <span className="text-base font-medium text-slate-500">kg</span>
-                  </p>
-                  <p className="text-xs text-slate-500 mt-0.5">Based on claimed rescue volume</p>
-                </div>
-                <div className="w-11 h-11 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
-                  <Leaf className="w-5 h-5" />
-                </div>
-              </div>
-            </div>
-          </div>
+      {statusNotice && (
+        <div className="bg-emerald-900 text-emerald-50 text-xs sm:text-sm px-6 py-2 flex items-center justify-between max-w-7xl w-full mx-auto mt-3 rounded-xl">
+          <span>{statusNotice}</span>
+          <button
+            type="button"
+            onClick={() => setStatusNotice('')}
+            className="text-emerald-200 hover:text-white font-semibold ml-4 cursor-pointer"
+          >
+            Dismiss
+          </button>
         </div>
-      </section>
+      )}
 
-      {/* Live Rescue Board */}
-      <section id="live-board" className="max-w-7xl w-full mx-auto px-4 sm:px-8 py-10">
-        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-6">
-          <div>
-            <h2 className="text-2xl font-bold tracking-tight text-slate-950">
-              Live Rescue Board
-            </h2>
-            <p className="text-sm text-slate-600 mt-1">
-              Claim batches below to lock them, copy a WhatsApp pickup plan, or launch Google Maps.
-            </p>
-          </div>
-          <div className="flex items-center gap-2 text-xs font-medium text-slate-600">
-            <span className="inline-flex items-center gap-1.5 bg-white border border-slate-200 px-3 py-1.5 rounded-full">
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" /> Auto-expires unclaimed batches
-            </span>
-          </div>
-        </div>
+      {/* PAGE 1: Home / Two Separate Logins */}
+      {activePage === 'home' && (
+        <section className="flex-1 bg-[#FAF9F6]">
+          <div className="max-w-7xl mx-auto px-5 sm:px-8 py-14 lg:py-20">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
+              <div className="lg:col-span-7 space-y-6">
+                <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-900 bg-amber-100/80 border border-amber-200 px-3 py-1 rounded-full">
+                  <Sparkles className="w-3.5 h-3.5 text-amber-600" />
+                  Role-Isolated Access
+                </div>
 
-        <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden grid grid-cols-1 lg:grid-cols-12">
-          {/* Sidebar List */}
-          <aside className="lg:col-span-5 xl:col-span-4 p-5 overflow-y-auto max-h-[680px] space-y-3 border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-50/40">
-            <div className="p-3.5 rounded-2xl bg-white border border-slate-200 space-y-3 shadow-2xs">
-              <div className="flex items-center gap-2">
-                <UserCheck className="w-4 h-4 text-emerald-800 shrink-0" />
-                <input
-                  type="text"
-                  placeholder="Volunteer / NGO name for claims..."
-                  value={volunteerName}
-                  onChange={(e) => setVolunteerName(e.target.value)}
-                  className="w-full px-2.5 py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
-                />
-              </div>
+                <h1 className="text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight text-slate-950 leading-[1.08]">
+                  Rescue surplus meals before the clock runs out.
+                </h1>
 
-              <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                {['ALL', 'Veg', 'Non-Veg', 'Mixed'].map((diet) => (
-                  <button
-                    key={diet}
-                    onClick={() => setDietaryFilter(diet)}
-                    className={`px-3 py-1 rounded-full font-medium transition cursor-pointer ${
-                      dietaryFilter === diet
-                        ? 'bg-emerald-900 text-white'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
-                  >
-                    {diet === 'ALL' ? 'All Diet' : diet}
-                  </button>
-                ))}
-              </div>
+                <p className="text-base sm:text-lg text-slate-600 max-w-2xl leading-relaxed">
+                  Donors and volunteers use separate logins and isolated dashboards. Logging in as a
+                  Donor reveals only the Donor Hub; logging in as a Volunteer reveals only the
+                  Volunteer Hub.
+                </p>
 
-              <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                {['ALL', 'AVAILABLE', 'CLAIMED'].map((status) => (
-                  <button
-                    key={status}
-                    onClick={() => setStatusFilter(status)}
-                    className={`px-3 py-1 rounded-full font-medium transition cursor-pointer ${
-                      statusFilter === status
-                        ? 'bg-slate-900 text-white'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
-                  >
-                    {status === 'ALL' ? 'All Status' : status}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {visibleBatches.length === 0 ? (
-              <div className="p-8 text-center text-sm text-slate-500 border border-dashed border-slate-300 rounded-2xl bg-white">
-                No active batches match your filters right now.
-                <button
-                  onClick={openModal}
-                  className="block mx-auto mt-3 text-emerald-800 font-semibold hover:underline cursor-pointer"
-                >
-                  + Post the first batch
-                </button>
-              </div>
-            ) : (
-              visibleBatches.map((batch) => {
-                const remainingMs = batch.expiresAt
-                  ? Math.max(0, new Date(batch.expiresAt).getTime() - nowTick)
-                  : 0;
-                const isUrgent = batch.status === 'AVAILABLE' && remainingMs <= 30 * 60 * 1000;
-                const isLarge = Number(batch.portions) >= 40;
-                const isSelected = batch.id === selectedId;
-                const accentBorder =
-                  batch.status === 'CLAIMED'
-                    ? 'border-l-emerald-600'
-                    : isUrgent
-                    ? 'border-l-amber-500'
-                    : 'border-l-sky-500';
-
-                return (
-                  <div
-                    key={batch.id}
-                    onClick={() => setSelectedId(batch.id)}
-                    className={`p-4 rounded-2xl border border-l-4 transition cursor-pointer bg-white ${accentBorder} ${
-                      isSelected
-                        ? 'border-emerald-400 ring-2 ring-emerald-100 shadow-sm'
-                        : 'border-slate-200 hover:border-slate-300'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <h3 className="font-semibold text-slate-950">{batch.item}</h3>
-                        <p className="text-sm text-slate-600">{batch.donor}</p>
-                      </div>
-                      <span
-                        className={`text-xs font-semibold px-2.5 py-1 rounded-full whitespace-nowrap tabular-nums ${
-                          batch.status === 'CLAIMED'
-                            ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                            : isUrgent
-                            ? 'bg-amber-50 text-amber-800 border border-amber-200'
-                            : 'bg-sky-50 text-sky-800 border border-sky-200'
-                        }`}
-                      >
-                        {batch.status === 'CLAIMED'
-                          ? 'Claimed'
-                          : formatCountdown(batch.expiresAt, nowTick)}
-                      </span>
-                    </div>
-
-                    {(isUrgent || isLarge) && (
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        {isUrgent && (
-                          <span className="text-[11px] font-semibold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full">
-                            Urgent Rescue
-                          </span>
-                        )}
-                        {isLarge && (
-                          <span className="text-[11px] font-semibold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
-                            Large Donation
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
-                      <span className="flex items-center gap-1">
-                        <Package className="w-3.5 h-3.5 text-slate-400" />
-                        {batch.portions} portions
-                      </span>
-                      <span className="flex items-center gap-1">
-                        <Clock className="w-3.5 h-3.5 text-slate-400" />
-                        {batch.dietary}
-                      </span>
-                      <span className="flex items-center gap-1">
-                        <MapPin className="w-3.5 h-3.5 text-slate-400" />
-                        {batch.address}
-                      </span>
-                    </div>
-
-                    {batch.status === 'CLAIMED' && batch.claimedBy && (
-                      <div className="mt-2.5 text-xs text-emerald-900 bg-emerald-50/80 border border-emerald-200/80 rounded-xl px-3 py-1.5 flex items-center justify-between">
-                        <span>
-                          Claimed by <strong>{batch.claimedBy}</strong>
-                        </span>
-                        {batch.claimedAt && (
-                          <span className="text-emerald-700/80">
-                            {new Date(batch.claimedAt).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="mt-3.5">
-                      {batch.status === 'AVAILABLE' ? (
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleClaim(batch.id);
-                          }}
-                          className="w-full py-2 px-3 rounded-xl bg-emerald-900 hover:bg-emerald-800 text-white text-sm font-medium transition cursor-pointer"
-                        >
-                          Claim Pickup Batch
-                        </button>
-                      ) : (
-                        <div className="flex items-center gap-2">
-                          <div className="flex-1 py-2 px-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-medium flex items-center justify-center gap-1.5">
-                            <CheckCircle2 className="w-4 h-4" /> Locked
-                          </div>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleRelease(batch.id);
-                            }}
-                            className="py-2 px-3 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-sm font-medium transition cursor-pointer"
-                          >
-                            Release
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </aside>
-
-          {/* Interactive Map */}
-          <div className="lg:col-span-7 xl:col-span-8 h-[480px] lg:h-[680px] relative">
-            <div className="absolute top-4 left-1/2 -translate-x-1/2 z-[400] bg-white/95 backdrop-blur-md border border-slate-200 shadow-md rounded-2xl sm:rounded-full px-4 py-2 text-xs sm:text-sm flex flex-wrap items-center justify-center gap-2.5 max-w-[94%]">
-              <Route className="w-4 h-4 text-emerald-800 shrink-0" />
-              {claimedBatches.length < 2 ? (
-                <span className="text-slate-600">
-                  Claim at least <strong>2 batches</strong> to calculate an OSRM route
-                </span>
-              ) : routeStats ? (
-                <>
-                  <span className="text-slate-900 font-medium">
-                    {routeStats.stops} stops • <strong>{routeStats.distanceKm} km</strong> •{' '}
-                    <strong>~{routeStats.etaMins} min</strong> ETA
-                    {routeLoading ? ' (updating…)' : ''}
-                  </span>
-                  <div className="flex items-center gap-1.5">
+                {userSession ? (
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
                     <button
                       type="button"
-                      onClick={handleCopyPickupPlan}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold transition cursor-pointer"
-                      title="Copy WhatsApp-ready pickup plan"
+                      onClick={() =>
+                        setActivePage(isDonorAuthenticated ? 'donor' : 'volunteer')
+                      }
+                      className="inline-flex items-center gap-2 bg-emerald-900 hover:bg-emerald-800 text-white font-semibold px-6 py-3 rounded-xl shadow-sm transition cursor-pointer"
                     >
-                      {copiedPlan ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-emerald-700" /> Copied
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5" /> Copy Plan
-                        </>
-                      )}
+                      Open {userSession.role} Hub
+                      <ArrowRight className="w-4 h-4 text-amber-300" />
                     </button>
-                    <a
-                      href={googleMapsUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-900 hover:bg-emerald-800 text-white text-xs font-semibold transition"
+                    <button
+                      type="button"
+                      onClick={handleLogout}
+                      className="inline-flex items-center gap-2 bg-white hover:bg-slate-50 text-slate-900 border border-slate-300 font-semibold px-5 py-3 rounded-xl transition cursor-pointer"
                     >
-                      <Navigation className="w-3.5 h-3.5 text-amber-300" /> Google Maps
-                    </a>
+                      Switch Role (Sign Out)
+                    </button>
                   </div>
-                </>
-              ) : (
-                <span className="text-slate-600">Calculating OSRM route…</span>
-              )}
-            </div>
-
-            <MapContainer
-              center={DEFAULT_CENTER}
-              zoom={13}
-              scrollWheelZoom={true}
-              className="h-full w-full"
-            >
-              <TileLayer
-                attribution='&copy; OpenStreetMap contributors'
-                url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-              />
-              <MapViewportSync
-                selectedId={selectedId}
-                center={mapCenter}
-                routeKey={claimedRouteKey}
-                routeCoords={routeCoords}
-              />
-              {routeCoords.length > 1 && (
-                <Polyline
-                  positions={routeCoords}
-                  pathOptions={{ color: '#065F46', weight: 5, opacity: 0.9 }}
-                />
-              )}
-              {visibleBatches.map((batch) => (
-                <Marker
-                  key={batch.id}
-                  position={[batch.lat, batch.lng]}
-                  eventHandlers={{ click: () => setSelectedId(batch.id) }}
-                >
-                  <Popup>
-                    <div className="text-sm">
-                      <p className="font-semibold text-slate-900">{batch.item}</p>
-                      <p className="text-slate-600">{batch.donor}</p>
-                      <p className="text-xs text-slate-500">{batch.address}</p>
-                      <p className="mt-1 text-xs font-medium text-emerald-700">
-                        {batch.portions} portions • {batch.status}
-                        {batch.claimedBy ? ` (${batch.claimedBy})` : ''}
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 max-w-xl">
+                    <button
+                      type="button"
+                      onClick={() => openPortalLogin('Donor')}
+                      className="p-5 rounded-2xl bg-white border border-amber-300 hover:border-amber-500 shadow-sm text-left transition cursor-pointer group"
+                    >
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="w-10 h-10 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center">
+                          <Store className="w-5 h-5" />
+                        </span>
+                        <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-amber-700 transition" />
+                      </div>
+                      <p className="font-bold text-slate-950">Donor Login</p>
+                      <p className="text-xs text-slate-600 mt-1">
+                        Opens only the Donor Hub to post available food batches.
                       </p>
-                    </div>
-                  </Popup>
-                </Marker>
-              ))}
-            </MapContainer>
-          </div>
-        </div>
-      </section>
+                    </button>
 
-      {/* How It Works */}
-      <section id="how-it-works" className="max-w-7xl w-full mx-auto px-5 sm:px-8 pb-16 pt-4">
-        <div className="text-center max-w-xl mx-auto mb-10">
-          <h2 className="text-2xl font-bold tracking-tight text-slate-950">How It Works</h2>
-          <p className="text-sm text-slate-600 mt-1.5">
-            Three simple steps to move surplus food safely before expiry.
-          </p>
-        </div>
+                    <button
+                      type="button"
+                      onClick={() => openPortalLogin('Volunteer')}
+                      className="p-5 rounded-2xl bg-emerald-900 hover:bg-emerald-800 text-white shadow-sm text-left transition cursor-pointer group"
+                    >
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="w-10 h-10 rounded-xl bg-white/15 text-amber-300 flex items-center justify-center">
+                          <Truck className="w-5 h-5" />
+                        </span>
+                        <ArrowRight className="w-4 h-4 text-emerald-200 group-hover:text-amber-300 transition" />
+                      </div>
+                      <p className="font-bold text-white">Volunteer Login</p>
+                      <p className="text-xs text-emerald-100 mt-1">
+                        Opens only the Volunteer Hub to claim orders & route pickups.
+                      </p>
+                    </button>
+                  </div>
+                )}
+              </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          {[
-            {
-              step: '01',
-              title: 'Donors Post Surplus',
-              desc: 'Bakeries, hostels, or halls enter portions, dietary tags, pickup window, and pinpoint the exact address on the map.',
-            },
-            {
-              step: '02',
-              title: 'Volunteers Claim & Lock',
-              desc: 'Verified volunteers claim available batches under their name, locking them so no two teams head to the same pickup.',
-            },
-            {
-              step: '03',
-              title: 'Auto-Routed Pickup',
-              desc: 'Claim two or more stops to draw the driving route, copy a WhatsApp dispatch list, or open navigation in Google Maps.',
-            },
-          ].map((item) => (
-            <div
-              key={item.step}
-              className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs"
-            >
-              <span className="inline-block text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full mb-4">
-                Step {item.step}
-              </span>
-              <h3 className="text-lg font-semibold text-slate-950">{item.title}</h3>
-              <p className="text-sm text-slate-600 mt-2 leading-relaxed">{item.desc}</p>
+              {/* Live Impact & CO2 Strip */}
+              <div className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-1 gap-4">
+                <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                      Active Available
+                    </p>
+                    <p className="mt-1 text-3xl font-bold text-slate-950 tabular-nums">
+                      {availableCount}
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {totalAvailablePortions} fresh portions open
+                    </p>
+                  </div>
+                  <div className="w-11 h-11 rounded-xl bg-sky-50 text-sky-700 flex items-center justify-center">
+                    <MapPin className="w-5 h-5" />
+                  </div>
+                </div>
+
+                <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                      Rescued So Far
+                    </p>
+                    <p className="mt-1 text-3xl font-bold text-emerald-900 tabular-nums">
+                      {claimedPortions}{' '}
+                      <span className="text-base font-medium text-slate-500">meals</span>
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      ~{savedKg} kg food saved across {claimedBatches.length} stop(s)
+                    </p>
+                  </div>
+                  <div className="w-11 h-11 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center">
+                    <Package className="w-5 h-5" />
+                  </div>
+                </div>
+
+                <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                      Est. CO₂ Avoided
+                    </p>
+                    <p className="mt-1 text-3xl font-bold text-amber-600 tabular-nums">
+                      {co2AvoidedKg}{' '}
+                      <span className="text-base font-medium text-slate-500">kg</span>
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5">Based on claimed rescue volume</p>
+                  </div>
+                  <div className="w-11 h-11 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
+                    <Leaf className="w-5 h-5" />
+                  </div>
+                </div>
+              </div>
             </div>
-          ))}
-        </div>
-      </section>
+          </div>
+        </section>
+      )}
+
+      {/* PAGE 2: Donor Hub (Strict Donor-only gate) */}
+      {activePage === 'donor' && !isDonorAuthenticated && (
+        <section className="flex-1 flex items-center justify-center px-5 py-14">
+          <div className="bg-white rounded-3xl border border-amber-200 shadow-sm max-w-md w-full p-7 text-center space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-amber-100 text-amber-800 flex items-center justify-center mx-auto">
+              <Store className="w-6 h-6" />
+            </div>
+            <h1 className="text-xl font-bold text-slate-950">Donor Login Required</h1>
+            <p className="text-sm text-slate-600">
+              The Donor Hub is only accessible after signing in with a Donor account.
+            </p>
+            <button
+              type="button"
+              onClick={() => openPortalLogin('Donor')}
+              className="w-full py-2.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold rounded-xl transition cursor-pointer"
+            >
+              Go to Donor Login
+            </button>
+          </div>
+        </section>
+      )}
+
+      {activePage === 'donor' && isDonorAuthenticated && (
+        <section className="max-w-7xl w-full mx-auto px-4 sm:px-8 py-8 flex-1">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-6">
+            <div>
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-amber-800 bg-amber-100 border border-amber-200 px-3 py-1 rounded-full mb-2">
+                <Store className="w-3.5 h-3.5" /> Donor Hub • {userSession.name}
+              </span>
+              <h1 className="text-2xl font-bold tracking-tight text-slate-950">
+                Post Available Surplus Food
+              </h1>
+              <p className="text-sm text-slate-600 mt-1">
+                Publish what is ready for pickup. Volunteers will see and claim it in their own
+                login portal.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* Donor Post Form */}
+            <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200 shadow-sm p-6">
+              <form onSubmit={handleAddBatch} className="space-y-4 text-sm">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Donor / Kitchen Name
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g., Annapoorna Bakery"
+                      value={formData.donor}
+                      onChange={(e) => setFormData({ ...formData, donor: e.target.value })}
+                      className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Food Description</label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g., 25 boxes of veg biryani"
+                      value={formData.item}
+                      onChange={(e) => setFormData({ ...formData, item: e.target.value })}
+                      className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-3">
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Portions</label>
+                    <input
+                      type="number"
+                      min="1"
+                      required
+                      value={formData.portions}
+                      onChange={(e) => setFormData({ ...formData, portions: e.target.value })}
+                      className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Dietary Tag</label>
+                    <select
+                      value={formData.dietary}
+                      onChange={(e) => setFormData({ ...formData, dietary: e.target.value })}
+                      className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600 bg-white"
+                    >
+                      <option value="Veg">Veg</option>
+                      <option value="Non-Veg">Non-Veg</option>
+                      <option value="Mixed">Mixed</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Valid (mins)</label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="480"
+                      required
+                      value={formData.minsLeft}
+                      onChange={(e) => setFormData({ ...formData, minsLeft: e.target.value })}
+                      className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Area / Address</label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g., Porur, Chennai"
+                      value={formData.address}
+                      onChange={(e) => {
+                        setResolvedCoords(null);
+                        setGeoStatus('');
+                        setFormData({ ...formData, address: e.target.value });
+                      }}
+                      className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleLookupAddress}
+                      disabled={geocoding}
+                      className="px-4 py-2.5 border border-slate-300 rounded-xl hover:bg-slate-100 text-slate-800 font-medium inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
+                    >
+                      <Search className="w-4 h-4" /> Locate
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs text-slate-600">
+                    <span className="font-medium">Click map to drop exact pickup pin</span>
+                    {resolvedCoords && (
+                      <span className="tabular-nums text-emerald-800 font-medium">
+                        {resolvedCoords.lat.toFixed(4)}, {resolvedCoords.lng.toFixed(4)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="h-56 w-full rounded-2xl overflow-hidden border border-slate-300">
+                    <MapContainer
+                      center={pickerCenter}
+                      zoom={12}
+                      scrollWheelZoom={true}
+                      className="h-full w-full"
+                    >
+                      <TileLayer
+                        attribution="&copy; OpenStreetMap contributors"
+                        url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                      />
+                      <PickerCenterSync center={pickerCenter} />
+                      <PickerClickHandler onPick={handlePickOnMap} />
+                      {resolvedCoords && (
+                        <Marker position={[resolvedCoords.lat, resolvedCoords.lng]} />
+                      )}
+                    </MapContainer>
+                  </div>
+                </div>
+
+                {geoStatus && (
+                  <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5">
+                    {geocoding ? 'Searching map coordinates…' : geoStatus}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={geocoding || submittingBatch}
+                  className="w-full py-3 bg-emerald-900 hover:bg-emerald-800 text-white font-semibold rounded-xl transition cursor-pointer disabled:opacity-60 inline-flex items-center justify-center gap-2"
+                >
+                  <Plus className="w-4 h-4 text-amber-300" />
+                  {submittingBatch
+                    ? 'Publishing Batch…'
+                    : geocoding
+                    ? 'Locating Address…'
+                    : 'Publish Available Batch'}
+                </button>
+              </form>
+            </div>
+
+            {/* Donor Active Postings Status */}
+            <div className="lg:col-span-5 bg-white rounded-3xl border border-slate-200 shadow-sm p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-bold text-slate-950">
+                  Posted Batches ({donorBatches.length})
+                </h2>
+                <span className="text-xs text-slate-500">Claim status only</span>
+              </div>
+
+              {donorBatches.length === 0 ? (
+                <div className="p-8 text-center text-sm text-slate-500 border border-dashed border-slate-300 rounded-2xl">
+                  No batches posted yet.
+                </div>
+              ) : (
+                <div className="space-y-3 max-h-[540px] overflow-y-auto pr-1">
+                  {donorBatches.map((batch) => (
+                    <div
+                      key={batch.id}
+                      className="p-4 rounded-2xl border border-slate-200 bg-slate-50/50 space-y-2"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <p className="font-semibold text-slate-950">{batch.item}</p>
+                          <p className="text-xs text-slate-600">
+                            {batch.donor} • {batch.portions} portions • {batch.dietary}
+                          </p>
+                        </div>
+                        <span
+                          className={`text-xs font-semibold px-2.5 py-1 rounded-full tabular-nums ${
+                            batch.status === 'CLAIMED'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-sky-100 text-sky-800'
+                          }`}
+                        >
+                          {batch.status === 'CLAIMED'
+                            ? 'Claimed'
+                            : formatCountdown(batch.expiresAt, nowTick)}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 flex items-center gap-1">
+                        <MapPin className="w-3.5 h-3.5 shrink-0" /> {batch.address}
+                      </p>
+                      {batch.status === 'CLAIMED' && batch.claimedBy && (
+                        <p className="text-xs font-medium text-emerald-800">
+                          Pickup assigned to {batch.claimedBy}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* PAGE 3: Volunteer Hub (Strict Volunteer-only gate) */}
+      {activePage === 'volunteer' && !isVolunteerAuthenticated && (
+        <section className="flex-1 flex items-center justify-center px-5 py-14">
+          <div className="bg-white rounded-3xl border border-emerald-200 shadow-sm max-w-md w-full p-7 text-center space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-900 flex items-center justify-center mx-auto">
+              <Truck className="w-6 h-6" />
+            </div>
+            <h1 className="text-xl font-bold text-slate-950">Volunteer Login Required</h1>
+            <p className="text-sm text-slate-600">
+              The Volunteer Hub is only accessible after signing in with a Volunteer account.
+            </p>
+            <button
+              type="button"
+              onClick={() => openPortalLogin('Volunteer')}
+              className="w-full py-2.5 bg-emerald-900 hover:bg-emerald-800 text-white font-semibold rounded-xl transition cursor-pointer"
+            >
+              Go to Volunteer Login
+            </button>
+          </div>
+        </section>
+      )}
+
+      {activePage === 'volunteer' && isVolunteerAuthenticated && (
+        <section className="max-w-7xl w-full mx-auto px-4 sm:px-8 py-8 flex-1">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-6">
+            <div>
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-emerald-900 bg-emerald-100 border border-emerald-200 px-3 py-1 rounded-full mb-2">
+                <Truck className="w-3.5 h-3.5" /> Volunteer Hub • {userSession.name}
+              </span>
+              <h1 className="text-2xl font-bold tracking-tight text-slate-950">
+                Claim & Route Orders
+              </h1>
+              <p className="text-sm text-slate-600 mt-1">
+                Claim available batches to lock them, copy a WhatsApp pickup plan, or launch Google
+                Maps.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 text-xs font-medium text-slate-600">
+              <span className="inline-flex items-center gap-1.5 bg-white border border-slate-200 px-3 py-1.5 rounded-full">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" /> Auto-expires unclaimed
+                batches
+              </span>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden grid grid-cols-1 lg:grid-cols-12">
+            {/* Sidebar List */}
+            <aside className="lg:col-span-5 xl:col-span-4 p-5 overflow-y-auto max-h-[680px] space-y-3 border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-50/40">
+              <div className="p-3.5 rounded-2xl bg-white border border-slate-200 space-y-3 shadow-2xs">
+                <div className="flex items-center gap-2">
+                  <UserCheck className="w-4 h-4 text-emerald-800 shrink-0" />
+                  <input
+                    type="text"
+                    placeholder="Volunteer / NGO name for claims..."
+                    value={volunteerName}
+                    onChange={(e) => setVolunteerName(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  {['ALL', 'Veg', 'Non-Veg', 'Mixed'].map((diet) => (
+                    <button
+                      key={diet}
+                      type="button"
+                      onClick={() => setDietaryFilter(diet)}
+                      className={`px-3 py-1 rounded-full font-medium transition cursor-pointer ${
+                        dietaryFilter === diet
+                          ? 'bg-emerald-900 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      {diet === 'ALL' ? 'All Diet' : diet}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  {['ALL', 'AVAILABLE', 'CLAIMED'].map((status) => (
+                    <button
+                      key={status}
+                      type="button"
+                      onClick={() => setStatusFilter(status)}
+                      className={`px-3 py-1 rounded-full font-medium transition cursor-pointer ${
+                        statusFilter === status
+                          ? 'bg-slate-900 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      {status === 'ALL' ? 'All Status' : status}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {visibleBatches.length === 0 ? (
+                <div className="p-8 text-center text-sm text-slate-500 border border-dashed border-slate-300 rounded-2xl bg-white">
+                  No active orders match your filters right now.
+                </div>
+              ) : (
+                visibleBatches.map((batch) => {
+                  const remainingMs = batch.expiresAt
+                    ? Math.max(0, new Date(batch.expiresAt).getTime() - nowTick)
+                    : 0;
+                  const isUrgent = batch.status === 'AVAILABLE' && remainingMs <= 30 * 60 * 1000;
+                  const isLarge = Number(batch.portions) >= 40;
+                  const isSelected = batch.id === selectedId;
+                  const accentBorder =
+                    batch.status === 'CLAIMED'
+                      ? 'border-l-emerald-600'
+                      : isUrgent
+                      ? 'border-l-amber-500'
+                      : 'border-l-sky-500';
+
+                  return (
+                    <div
+                      key={batch.id}
+                      onClick={() => setSelectedId(batch.id)}
+                      className={`p-4 rounded-2xl border border-l-4 transition cursor-pointer bg-white ${accentBorder} ${
+                        isSelected
+                          ? 'border-emerald-400 ring-2 ring-emerald-100 shadow-sm'
+                          : 'border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <h3 className="font-semibold text-slate-950">{batch.item}</h3>
+                          <p className="text-sm text-slate-600">{batch.donor}</p>
+                        </div>
+                        <span
+                          className={`text-xs font-semibold px-2.5 py-1 rounded-full whitespace-nowrap tabular-nums ${
+                            batch.status === 'CLAIMED'
+                              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                              : isUrgent
+                              ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                              : 'bg-sky-50 text-sky-800 border border-sky-200'
+                          }`}
+                        >
+                          {batch.status === 'CLAIMED'
+                            ? 'Claimed'
+                            : formatCountdown(batch.expiresAt, nowTick)}
+                        </span>
+                      </div>
+
+                      {(isUrgent || isLarge) && (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {isUrgent && (
+                            <span className="text-[11px] font-semibold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full">
+                              Urgent Rescue
+                            </span>
+                          )}
+                          {isLarge && (
+                            <span className="text-[11px] font-semibold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
+                              Large Donation
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                        <span className="flex items-center gap-1">
+                          <Package className="w-3.5 h-3.5 text-slate-400" />
+                          {batch.portions} portions
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <Clock className="w-3.5 h-3.5 text-slate-400" />
+                          {batch.dietary}
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <MapPin className="w-3.5 h-3.5 text-slate-400" />
+                          {batch.address}
+                        </span>
+                      </div>
+
+                      {batch.status === 'CLAIMED' && batch.claimedBy && (
+                        <div className="mt-2.5 text-xs text-emerald-900 bg-emerald-50/80 border border-emerald-200/80 rounded-xl px-3 py-1.5 flex items-center justify-between">
+                          <span>
+                            Claimed by <strong>{batch.claimedBy}</strong>
+                          </span>
+                          {batch.claimedAt && (
+                            <span className="text-emerald-700/80">
+                              {new Date(batch.claimedAt).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="mt-3.5">
+                        {batch.status === 'AVAILABLE' ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleClaim(batch.id);
+                            }}
+                            className="w-full py-2 px-3 rounded-xl bg-emerald-900 hover:bg-emerald-800 text-white text-sm font-medium transition cursor-pointer"
+                          >
+                            Claim Pickup Order
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-2">
+                            <div className="flex-1 py-2 px-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-medium flex items-center justify-center gap-1.5">
+                              <CheckCircle2 className="w-4 h-4" /> Locked
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleRelease(batch.id);
+                              }}
+                              className="py-2 px-3 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-sm font-medium transition cursor-pointer"
+                            >
+                              Release
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </aside>
+
+            {/* Interactive Map */}
+            <div className="lg:col-span-7 xl:col-span-8 h-[480px] lg:h-[680px] relative">
+              <div className="absolute top-4 left-1/2 -translate-x-1/2 z-[400] bg-white/95 backdrop-blur-md border border-slate-200 shadow-md rounded-2xl sm:rounded-full px-4 py-2 text-xs sm:text-sm flex flex-wrap items-center justify-center gap-2.5 max-w-[94%]">
+                <Route className="w-4 h-4 text-emerald-800 shrink-0" />
+                {claimedBatches.length < 2 ? (
+                  <span className="text-slate-600">
+                    Claim at least <strong>2 orders</strong> to calculate an OSRM route
+                  </span>
+                ) : routeStats ? (
+                  <>
+                    <span className="text-slate-900 font-medium">
+                      {routeStats.stops} stops • <strong>{routeStats.distanceKm} km</strong> •{' '}
+                      <strong>~{routeStats.etaMins} min</strong> ETA
+                      {routeLoading ? ' (updating…)' : ''}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleCopyPickupPlan}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold transition cursor-pointer"
+                      >
+                        {copiedPlan ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-700" /> Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" /> Copy Plan
+                          </>
+                        )}
+                      </button>
+                      <a
+                        href={googleMapsUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-900 hover:bg-emerald-800 text-white text-xs font-semibold transition"
+                      >
+                        <Navigation className="w-3.5 h-3.5 text-amber-300" /> Google Maps
+                      </a>
+                    </div>
+                  </>
+                ) : (
+                  <span className="text-slate-600">Calculating OSRM route…</span>
+                )}
+              </div>
+
+              <MapContainer
+                center={DEFAULT_CENTER}
+                zoom={13}
+                scrollWheelZoom={true}
+                className="h-full w-full"
+              >
+                <TileLayer
+                  attribution="&copy; OpenStreetMap contributors"
+                  url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                />
+                <MapViewportSync
+                  selectedId={selectedId}
+                  center={mapCenter}
+                  routeKey={claimedRouteKey}
+                  routeCoords={routeCoords}
+                />
+                {routeCoords.length > 1 && (
+                  <Polyline
+                    positions={routeCoords}
+                    pathOptions={{ color: '#065F46', weight: 5, opacity: 0.9 }}
+                  />
+                )}
+                {visibleBatches.map((batch) => (
+                  <Marker
+                    key={batch.id}
+                    position={[batch.lat, batch.lng]}
+                    eventHandlers={{ click: () => setSelectedId(batch.id) }}
+                  >
+                    <Popup>
+                      <div className="text-sm">
+                        <p className="font-semibold text-slate-900">{batch.item}</p>
+                        <p className="text-slate-600">{batch.donor}</p>
+                        <p className="text-xs text-slate-500">{batch.address}</p>
+                        <p className="mt-1 text-xs font-medium text-emerald-700">
+                          {batch.portions} portions • {batch.status}
+                          {batch.claimedBy ? ` (${batch.claimedBy})` : ''}
+                        </p>
+                      </div>
+                    </Popup>
+                  </Marker>
+                ))}
+              </MapContainer>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* PAGE 4: How It Works */}
+      {activePage === 'guide' && (
+        <section className="max-w-7xl w-full mx-auto px-5 sm:px-8 py-14 flex-1">
+          <div className="text-center max-w-xl mx-auto mb-10">
+            <h1 className="text-3xl font-bold tracking-tight text-slate-950">How It Works</h1>
+            <p className="text-sm text-slate-600 mt-2">
+              Two separate login portals keep donor posting and volunteer pickup routing isolated.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            {[
+              {
+                step: '01',
+                title: 'Donor Login → Donor Hub',
+                desc: 'Donors sign in through the Donor Login portal to post available portions, dietary tags, expiry windows, and map pins.',
+              },
+              {
+                step: '02',
+                title: 'Volunteer Login → Volunteer Hub',
+                desc: 'Volunteers sign in through the Volunteer Login portal to claim live orders and lock pickups without overlap.',
+              },
+              {
+                step: '03',
+                title: 'Multi-Stop OSRM Routing',
+                desc: 'Signed-in volunteers claim two or more stops to draw the driving route, copy a WhatsApp plan, or launch Google Maps.',
+              },
+            ].map((item) => (
+              <div
+                key={item.step}
+                className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs"
+              >
+                <span className="inline-block text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full mb-4">
+                  Step {item.step}
+                </span>
+                <h2 className="text-lg font-semibold text-slate-950">{item.title}</h2>
+                <p className="text-sm text-slate-600 mt-2 leading-relaxed">{item.desc}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* PAGE 5: Two Separate Login / Signup Portals */}
+      {activePage === 'login' && (
+        <section className="flex-1 flex items-center justify-center px-5 py-14">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-sm max-w-md w-full p-7">
+            {/* Portal Switcher: Donor Login vs Volunteer Login */}
+            <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl mb-5 text-xs font-semibold">
+              <button
+                type="button"
+                onClick={() => {
+                  setPortalRole('Donor');
+                  setAuthError('');
+                }}
+                className={`py-2 rounded-lg transition cursor-pointer inline-flex items-center justify-center gap-1.5 ${
+                  portalRole === 'Donor'
+                    ? 'bg-amber-500 text-slate-950 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Store className="w-3.5 h-3.5" /> Donor Login
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPortalRole('Volunteer');
+                  setAuthError('');
+                }}
+                className={`py-2 rounded-lg transition cursor-pointer inline-flex items-center justify-center gap-1.5 ${
+                  portalRole === 'Volunteer'
+                    ? 'bg-emerald-900 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Truck className="w-3.5 h-3.5" /> Volunteer Login
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2.5 mb-5">
+              <div
+                className={`w-10 h-10 rounded-xl flex items-center justify-center ${
+                  portalRole === 'Donor'
+                    ? 'bg-amber-100 text-amber-900'
+                    : 'bg-emerald-900 text-amber-300'
+                }`}
+              >
+                <LogIn className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="text-xl font-bold text-slate-950">
+                  {portalRole} {authMode === 'signup' ? 'Sign Up' : 'Login'}
+                </h1>
+                <p className="text-xs text-slate-500">
+                  {portalRole === 'Donor'
+                    ? 'Unlocks only the Donor Hub for posting surplus food.'
+                    : 'Unlocks only the Volunteer Hub for claiming & routing orders.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl mb-5 text-xs font-semibold">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('login');
+                  setAuthError('');
+                }}
+                className={`py-2 rounded-lg transition cursor-pointer ${
+                  authMode === 'login'
+                    ? 'bg-white text-slate-950 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('signup');
+                  setAuthError('');
+                }}
+                className={`py-2 rounded-lg transition cursor-pointer ${
+                  authMode === 'signup'
+                    ? 'bg-white text-slate-950 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Create {portalRole} Account
+              </button>
+            </div>
+
+            <form onSubmit={handleAuthSubmit} className="space-y-4 text-sm">
+              {authMode === 'signup' && (
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">
+                    {portalRole === 'Donor' ? 'Kitchen / Donor Name' : 'Volunteer / NGO Name'}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder={
+                      portalRole === 'Donor'
+                        ? 'e.g., Annapoorna Bakery'
+                        : 'e.g., Chennai Rescue Team'
+                    }
+                    value={loginForm.name}
+                    onChange={(e) => setLoginForm((prev) => ({ ...prev, name: e.target.value }))}
+                    className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Email Address</label>
+                <input
+                  type="email"
+                  required
+                  placeholder="name@example.org"
+                  value={loginForm.email}
+                  onChange={(e) => setLoginForm((prev) => ({ ...prev, email: e.target.value }))}
+                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  placeholder="At least 6 characters"
+                  value={loginForm.password}
+                  onChange={(e) =>
+                    setLoginForm((prev) => ({ ...prev, password: e.target.value }))
+                  }
+                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+
+              {authError && (
+                <div className="flex items-start gap-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{authError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={authSubmitting}
+                className={`w-full py-2.5 font-semibold rounded-xl transition cursor-pointer disabled:opacity-60 ${
+                  portalRole === 'Donor'
+                    ? 'bg-amber-500 hover:bg-amber-600 text-slate-950'
+                    : 'bg-emerald-900 hover:bg-emerald-800 text-white'
+                }`}
+              >
+                {authSubmitting
+                  ? authMode === 'signup'
+                    ? `Creating ${portalRole} Account…`
+                    : `Signing In to ${portalRole} Hub…`
+                  : authMode === 'signup'
+                  ? `Create ${portalRole} Account`
+                  : `Sign In to ${portalRole} Hub`}
+              </button>
+            </form>
+          </div>
+        </section>
+      )}
 
       {/* Footer */}
       <footer className="mt-auto border-t border-slate-200 bg-white">
@@ -1045,174 +1789,44 @@ export default function App() {
             <span>Surplus Food Router</span>
           </div>
           <p>Built with FastAPI • React • Leaflet • OpenStreetMap • OSRM</p>
-          <a
-            href="https://github.com/chennareddysravanthi7-ops/surplus-food-router"
-            target="_blank"
-            rel="noreferrer"
-            className="hover:text-emerald-900 font-medium transition"
-          >
-            Source on GitHub →
-          </a>
-        </div>
-      </footer>
-
-      {/* Post Batch Modal */}
-      {isModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl shadow-2xl max-w-lg w-full p-6 max-h-[92vh] overflow-y-auto border border-slate-200">
-            <div className="flex items-center justify-between mb-5">
-              <div>
-                <h2 className="text-lg font-bold text-slate-950">Post Surplus Food Batch</h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Search an address or click the mini-map to drop your pickup pin.
-                </p>
-              </div>
+          <div className="flex items-center gap-4">
+            {isDonorAuthenticated ? (
               <button
-                onClick={() => setIsModalOpen(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                type="button"
+                onClick={() => setActivePage('donor')}
+                className="hover:text-amber-800 font-medium transition cursor-pointer"
               >
-                <X className="w-5 h-5" />
+                Donor Hub →
               </button>
-            </div>
-
-            <form onSubmit={handleAddBatch} className="space-y-3.5 text-sm">
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Donor Name</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g., Annapoorna Bakery"
-                  value={formData.donor}
-                  onChange={(e) => setFormData({ ...formData, donor: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                />
-              </div>
-
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Food Description</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g., 15 boxes of veg biryani"
-                  value={formData.item}
-                  onChange={(e) => setFormData({ ...formData, item: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Portions</label>
-                  <input
-                    type="number"
-                    min="1"
-                    required
-                    value={formData.portions}
-                    onChange={(e) => setFormData({ ...formData, portions: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Dietary Tag</label>
-                  <select
-                    value={formData.dietary}
-                    onChange={(e) => setFormData({ ...formData, dietary: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600 bg-white"
-                  >
-                    <option value="Veg">Veg</option>
-                    <option value="Non-Veg">Non-Veg</option>
-                    <option value="Mixed">Mixed</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Valid For (mins)</label>
-                  <input
-                    type="number"
-                    min="1"
-                    max="480"
-                    required
-                    value={formData.minsLeft}
-                    onChange={(e) => setFormData({ ...formData, minsLeft: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Area / Address</label>
-                  <div className="flex gap-1.5">
-                    <input
-                      type="text"
-                      required
-                      placeholder="e.g., Gachibowli, Hyderabad"
-                      value={formData.address}
-                      onChange={(e) => {
-                        setResolvedCoords(null);
-                        setGeoStatus('');
-                        setFormData({ ...formData, address: e.target.value });
-                      }}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                    />
-                    <button
-                      type="button"
-                      onClick={handleLookupAddress}
-                      disabled={geocoding}
-                      className="px-2.5 py-2 border border-slate-300 rounded-xl hover:bg-slate-100 text-slate-700 shrink-0 cursor-pointer disabled:opacity-60"
-                      title="Find coordinates on map"
-                    >
-                      <Search className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs text-slate-600">
-                  <span className="font-medium">Click map to drop pickup pin</span>
-                  {resolvedCoords && (
-                    <span className="tabular-nums text-emerald-800 font-medium">
-                      {resolvedCoords.lat.toFixed(4)}, {resolvedCoords.lng.toFixed(4)}
-                    </span>
-                  )}
-                </div>
-                <div className="h-48 w-full rounded-2xl overflow-hidden border border-slate-300">
-                  <MapContainer
-                    center={pickerCenter}
-                    zoom={12}
-                    scrollWheelZoom={true}
-                    className="h-full w-full"
-                  >
-                    <TileLayer
-                      attribution='&copy; OpenStreetMap contributors'
-                      url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                    />
-                    <PickerCenterSync center={pickerCenter} />
-                    <PickerClickHandler onPick={handlePickOnMap} />
-                    {resolvedCoords && (
-                      <Marker position={[resolvedCoords.lat, resolvedCoords.lng]} />
-                    )}
-                  </MapContainer>
-                </div>
-              </div>
-
-              {geoStatus && (
-                <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
-                  {geocoding ? 'Searching map coordinates…' : geoStatus}
-                </p>
-              )}
-
+            ) : isVolunteerAuthenticated ? (
               <button
-                type="submit"
-                disabled={geocoding}
-                className="w-full mt-2 py-2.5 bg-emerald-900 hover:bg-emerald-800 text-white font-semibold rounded-xl transition cursor-pointer disabled:opacity-60"
+                type="button"
+                onClick={() => setActivePage('volunteer')}
+                className="hover:text-emerald-900 font-medium transition cursor-pointer"
               >
-                {geocoding ? 'Locating Address…' : 'Publish Batch to Map'}
+                Volunteer Hub →
               </button>
-            </form>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => openPortalLogin('Donor')}
+                  className="hover:text-amber-800 font-medium transition cursor-pointer"
+                >
+                  Donor Login
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openPortalLogin('Volunteer')}
+                  className="hover:text-emerald-900 font-medium transition cursor-pointer"
+                >
+                  Volunteer Login →
+                </button>
+              </>
+            )}
           </div>
         </div>
-      )}
+      </footer>
     </div>
   );
 }

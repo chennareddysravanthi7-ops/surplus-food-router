@@ -1,12 +1,22 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import os
+import secrets
 from typing import List, Optional
-from fastapi import FastAPI, Depends, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, text
-from sqlalchemy.orm import sessionmaker, declarative_base, Session
 
-SQLALCHEMY_DATABASE_URL = "sqlite:///./food_router.db"
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+import jwt
+from pydantic import BaseModel, Field
+from sqlalchemy import Column, DateTime, Float, Integer, String, create_engine, text
+from sqlalchemy.orm import Session, declarative_base, sessionmaker
+
+SQLALCHEMY_DATABASE_URL = os.getenv("SQLALCHEMY_DATABASE_URL", "sqlite:///./food_router.db")
+JWT_SECRET = os.getenv("JWT_SECRET", "dev-surplus-food-router-secret-change-in-prod")
+JWT_ALGORITHM = "HS256"
+JWT_EXP_HOURS = 24
+
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False}
 )
@@ -16,6 +26,50 @@ Base = declarative_base()
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def normalize_utc(dt: datetime | None) -> datetime:
+    if dt is None:
+        return utc_now()
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return f"{salt}${digest.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt, expected_hex = stored_hash.split("$", 1)
+    except ValueError:
+        return False
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return hmac.compare_digest(digest.hex(), expected_hex)
+
+
+def create_access_token(user_id: int, email: str, role: str) -> str:
+    payload = {
+        "sub": str(user_id),
+        "email": email,
+        "role": role,
+        "exp": utc_now() + timedelta(hours=JWT_EXP_HOURS),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False)
+    email = Column(String, unique=True, index=True, nullable=False)
+    role = Column(String, default="Volunteer", nullable=False)
+    password_hash = Column(String, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utc_now)
 
 
 class FoodBatch(Base):
@@ -66,6 +120,31 @@ def ensure_columns() -> None:
 ensure_columns()
 
 
+class SignupRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    email: str = Field(min_length=3, max_length=200)
+    password: str = Field(min_length=6, max_length=128)
+    role: str = Field(default="Volunteer")
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=200)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class UserOut(BaseModel):
+    id: int
+    name: str
+    email: str
+    role: str
+
+
+class AuthResponse(BaseModel):
+    accessToken: str
+    tokenType: str = "bearer"
+    user: UserOut
+
+
 class BatchCreate(BaseModel):
     donor: str
     item: str
@@ -102,7 +181,7 @@ app = FastAPI(title="Surplus Food Router API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -117,12 +196,23 @@ def get_db():
         db.close()
 
 
-def normalize_utc(dt: datetime | None) -> datetime:
-    if dt is None:
-        return utc_now()
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+def get_current_user(
+    authorization: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+) -> User:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        user_id = int(payload["sub"])
+    except Exception:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+    return user
 
 
 def expire_overdue_batches(db: Session) -> int:
@@ -161,6 +251,56 @@ def to_schema(row: FoodBatch) -> BatchOut:
         status=row.status,
         claimedBy=row.claimed_by,
         claimedAt=normalize_utc(row.claimed_at).isoformat() if row.claimed_at else None,
+    )
+
+
+@app.post("/api/auth/signup", response_model=AuthResponse)
+def signup(payload: SignupRequest, db: Session = Depends(get_db)):
+    email = payload.email.strip().lower()
+    role = payload.role if payload.role in ("Volunteer", "Donor") else "Volunteer"
+
+    existing = db.query(User).filter(User.email == email).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="An account with this email already exists")
+
+    user = User(
+        name=payload.name.strip(),
+        email=email,
+        role=role,
+        password_hash=hash_password(payload.password),
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    token = create_access_token(user.id, user.email, user.role)
+    return AuthResponse(
+        accessToken=token,
+        user=UserOut(id=user.id, name=user.name, email=user.email, role=user.role),
+    )
+
+
+@app.post("/api/auth/login", response_model=AuthResponse)
+def login(payload: LoginRequest, db: Session = Depends(get_db)):
+    email = payload.email.strip().lower()
+    user = db.query(User).filter(User.email == email).first()
+    if not user or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    token = create_access_token(user.id, user.email, user.role)
+    return AuthResponse(
+        accessToken=token,
+        user=UserOut(id=user.id, name=user.name, email=user.email, role=user.role),
+    )
+
+
+@app.get("/api/auth/me", response_model=UserOut)
+def get_me(current_user: User = Depends(get_current_user)):
+    return UserOut(
+        id=current_user.id,
+        name=current_user.name,
+        email=current_user.email,
+        role=current_user.role,
     )
 
 
