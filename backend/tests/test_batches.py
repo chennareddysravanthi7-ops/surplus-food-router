@@ -42,13 +42,11 @@ def client(tmp_path, monkeypatch):
     main_module.app.dependency_overrides.clear()
 
 
-def test_list_batches_seeds_samples(client):
+def test_list_batches_returns_empty_initially(client):
     test_client, _, _ = client
     res = test_client.get("/api/batches")
     assert res.status_code == 200
-    batches = res.json()
-    assert len(batches) == 3
-    assert all(b["status"] == "AVAILABLE" for b in batches)
+    assert res.json() == []
 
 
 def test_create_batch_and_volunteer_claim_flow(client):
@@ -99,7 +97,7 @@ def test_create_batch_and_volunteer_claim_flow(client):
     assert released["claimedAt"] is None
 
 
-def test_overdue_unclaimed_batch_expires_and_blocks_claim(client):
+def test_overdue_unclaimed_batch_is_deleted_and_blocks_claim(client):
     test_client, main_module, SessionLocal = client
 
     create_res = test_client.post(
@@ -121,7 +119,11 @@ def test_overdue_unclaimed_batch_expires_and_blocks_claim(client):
     # Backdate expires_at in SQLite to simulate an overdue batch
     db = SessionLocal()
     try:
-        row = db.query(main_module.FoodBatch).filter(main_module.FoodBatch.id == batch_id).first()
+        row = (
+            db.query(main_module.FoodBatch)
+            .filter(main_module.FoodBatch.id == batch_id)
+            .first()
+        )
         row.expires_at = datetime.now(timezone.utc) - timedelta(minutes=2)
         db.commit()
     finally:
@@ -129,15 +131,14 @@ def test_overdue_unclaimed_batch_expires_and_blocks_claim(client):
 
     check_res = test_client.post("/api/batches/expire-check")
     assert check_res.status_code == 200
-    assert check_res.json()["expiredCount"] >= 1
+    assert check_res.json()["deletedCount"] >= 1
 
     list_res = test_client.get("/api/batches")
-    target = next(b for b in list_res.json() if b["id"] == batch_id)
-    assert target["status"] == "EXPIRED"
-    assert target["secondsLeft"] == 0
+    assert list_res.status_code == 200
+    assert all(b["id"] != batch_id for b in list_res.json())
 
     claim_res = test_client.post(
         f"/api/batches/{batch_id}/claim",
         json={"volunteerName": "Volunteer A"},
     )
-    assert claim_res.status_code == 400
+    assert claim_res.status_code == 404

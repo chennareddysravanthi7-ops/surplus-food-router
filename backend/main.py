@@ -128,18 +128,17 @@ def normalize_utc(dt: datetime | None) -> datetime:
 def expire_overdue_batches(db: Session) -> int:
     now = utc_now()
     rows = db.query(FoodBatch).filter(FoodBatch.status == "AVAILABLE").all()
-    expired_count = 0
+    deleted_count = 0
     for row in rows:
         if row.expires_at is None:
             base_time = normalize_utc(row.created_at)
             row.expires_at = base_time + timedelta(minutes=max(1, row.mins_left or 60))
         if normalize_utc(row.expires_at) <= now:
-            row.status = "EXPIRED"
-            row.mins_left = 0
-            expired_count += 1
-    if expired_count:
+            db.delete(row)
+            deleted_count += 1
+    if deleted_count:
         db.commit()
-    return expired_count
+    return deleted_count
 
 
 def to_schema(row: FoodBatch) -> BatchOut:
@@ -167,51 +166,6 @@ def to_schema(row: FoodBatch) -> BatchOut:
 
 @app.get("/api/batches", response_model=List[BatchOut])
 def list_batches(db: Session = Depends(get_db)):
-    rows = db.query(FoodBatch).order_by(FoodBatch.id.desc()).all()
-    if not rows:
-        now = utc_now()
-        samples = [
-            FoodBatch(
-                donor="Sri Lakshmi Bakery",
-                item="Fresh Veg Puffs & Bread Loaves",
-                portions=24,
-                dietary="Veg",
-                mins_left=45,
-                address="Mount Poonamallee Rd, Porur",
-                lat=13.0382,
-                lng=80.1565,
-                status="AVAILABLE",
-                expires_at=now + timedelta(minutes=45),
-            ),
-            FoodBatch(
-                donor="Greenfield Hostel Mess",
-                item="Steamed Rice & Sambar Trays",
-                portions=40,
-                dietary="Veg",
-                mins_left=25,
-                address="Ramapuram Main Rd, Chennai",
-                lat=13.0317,
-                lng=80.1817,
-                status="AVAILABLE",
-                expires_at=now + timedelta(minutes=25),
-            ),
-            FoodBatch(
-                donor="Harbor Convention Hall",
-                item="Packed Buffet Meals (Sealed)",
-                portions=60,
-                dietary="Mixed",
-                mins_left=80,
-                address="Valasaravakkam Arcot Rd",
-                lat=13.0405,
-                lng=80.1723,
-                status="AVAILABLE",
-                expires_at=now + timedelta(minutes=80),
-            ),
-        ]
-        db.add_all(samples)
-        db.commit()
-        rows = db.query(FoodBatch).order_by(FoodBatch.id.desc()).all()
-
     expire_overdue_batches(db)
     rows = db.query(FoodBatch).order_by(FoodBatch.id.desc()).all()
     return [to_schema(r) for r in rows]
@@ -219,8 +173,8 @@ def list_batches(db: Session = Depends(get_db)):
 
 @app.post("/api/batches/expire-check")
 def run_expire_check(db: Session = Depends(get_db)):
-    expired_count = expire_overdue_batches(db)
-    return {"expiredCount": expired_count, "checkedAt": utc_now().isoformat()}
+    deleted_count = expire_overdue_batches(db)
+    return {"deletedCount": deleted_count, "checkedAt": utc_now().isoformat()}
 
 
 @app.post("/api/batches", response_model=BatchOut)
@@ -276,10 +230,16 @@ def release_batch(batch_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Batch not found")
     if batch.status != "CLAIMED":
         raise HTTPException(status_code=400, detail="Batch is not currently claimed")
+
+    expires_at = normalize_utc(batch.expires_at)
+    if expires_at <= utc_now():
+        db.delete(batch)
+        db.commit()
+        raise HTTPException(status_code=410, detail="Batch window expired and was removed")
+
     batch.status = "AVAILABLE"
     batch.claimed_by = None
     batch.claimed_at = None
-    expire_overdue_batches(db)
     db.commit()
     db.refresh(batch)
     return to_schema(batch)

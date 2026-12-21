@@ -1,6 +1,17 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MapContainer, TileLayer, Marker, Popup, Polyline } from 'react-leaflet';
-import { Clock, MapPin, Package, CheckCircle2, Navigation, Utensils, Plus, X, Route } from 'lucide-react';
+import {
+  Clock,
+  MapPin,
+  Package,
+  CheckCircle2,
+  Navigation,
+  Utensils,
+  Plus,
+  X,
+  Route,
+  UserCheck,
+} from 'lucide-react';
 import L from 'leaflet';
 import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
 import markerIcon from 'leaflet/dist/images/marker-icon.png';
@@ -14,6 +25,20 @@ L.Icon.Default.mergeOptions({
 });
 
 const API_URL = 'http://127.0.0.1:8000/api/batches';
+const VOLUNTEER_STORAGE_KEY = 'surplus_router_volunteer_name';
+
+function formatCountdown(expiresAt, nowMs = Date.now()) {
+  if (!expiresAt) return '00:00';
+  const diffSec = Math.max(0, Math.floor((new Date(expiresAt).getTime() - nowMs) / 1000));
+  const hours = Math.floor(diffSec / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  const secs = diffSec % 60;
+
+  if (hours > 0) {
+    return `${hours}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 
 export default function App() {
   const [batches, setBatches] = useState([]);
@@ -23,6 +48,13 @@ export default function App() {
   const [routeCoords, setRouteCoords] = useState([]);
   const [routeStats, setRouteStats] = useState(null);
   const [routeLoading, setRouteLoading] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [dietaryFilter, setDietaryFilter] = useState('ALL');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [volunteerName, setVolunteerName] = useState(
+    () => localStorage.getItem(VOLUNTEER_STORAGE_KEY) || ''
+  );
+  const expirySyncInFlight = useRef(false);
 
   const [formData, setFormData] = useState({
     donor: '',
@@ -33,27 +65,93 @@ export default function App() {
     address: '',
   });
 
-  useEffect(() => {
-    fetch(API_URL)
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
-      })
-      .then((data) => {
-        setBatches(data);
-        if (data.length > 0) setSelectedId(data[0].id);
-        setErrorMsg('');
-      })
-      .catch((err) => {
-        console.error('Failed to load batches:', err);
-        setErrorMsg('Cannot load batches from FastAPI (http://127.0.0.1:8000). Check uvicorn.');
-      });
+  const loadBatches = useCallback(async () => {
+    const res = await fetch(API_URL);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    setBatches(data);
+    setSelectedId((prev) => {
+      if (prev && data.some((b) => b.id === prev)) return prev;
+      return data.length > 0 ? data[0].id : null;
+    });
+    setErrorMsg('');
   }, []);
 
-  const claimedBatches = useMemo(
-    () => batches.filter((b) => b.status === 'CLAIMED'),
-    [batches]
+  useEffect(() => {
+    loadBatches().catch((err) => {
+      console.error('Failed to load batches:', err);
+      setErrorMsg('Cannot load batches from FastAPI (http://127.0.0.1:8000). Check uvicorn.');
+    });
+  }, [loadBatches]);
+
+  useEffect(() => {
+    localStorage.setItem(VOLUNTEER_STORAGE_KEY, volunteerName);
+  }, [volunteerName]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const syncExpiredBatches = useCallback(async () => {
+    if (expirySyncInFlight.current) return;
+    expirySyncInFlight.current = true;
+    try {
+      await fetch(`${API_URL}/expire-check`, { method: 'POST' });
+      await loadBatches();
+    } catch (err) {
+      console.error('Expiry sync failed:', err);
+    } finally {
+      expirySyncInFlight.current = false;
+    }
+  }, [loadBatches]);
+
+  useEffect(() => {
+    const hasOverdueAvailable = batches.some(
+      (b) =>
+        b.status === 'AVAILABLE' &&
+        b.expiresAt &&
+        new Date(b.expiresAt).getTime() <= nowTick
+    );
+    if (hasOverdueAvailable) {
+      setBatches((prev) =>
+        prev.filter(
+          (b) =>
+            b.status === 'CLAIMED' ||
+            (b.expiresAt && new Date(b.expiresAt).getTime() > nowTick)
+        )
+      );
+      syncExpiredBatches();
+    }
+  }, [batches, nowTick, syncExpiredBatches]);
+
+  const activeBatches = useMemo(
+    () =>
+      batches.filter(
+        (b) =>
+          b.status === 'CLAIMED' ||
+          (b.expiresAt && new Date(b.expiresAt).getTime() > nowTick)
+      ),
+    [batches, nowTick]
   );
+
+  const claimedBatches = useMemo(
+    () => activeBatches.filter((b) => b.status === 'CLAIMED'),
+    [activeBatches]
+  );
+
+  const availableCount = useMemo(
+    () => activeBatches.filter((b) => b.status === 'AVAILABLE').length,
+    [activeBatches]
+  );
+
+  const visibleBatches = useMemo(() => {
+    return activeBatches.filter((b) => {
+      const matchesDietary = dietaryFilter === 'ALL' || b.dietary === dietaryFilter;
+      const matchesStatus = statusFilter === 'ALL' || b.status === statusFilter;
+      return matchesDietary && matchesStatus;
+    });
+  }, [activeBatches, dietaryFilter, statusFilter]);
 
   useEffect(() => {
     if (claimedBatches.length < 2) {
@@ -63,10 +161,7 @@ export default function App() {
     }
 
     const controller = new AbortController();
-    const coordsParam = claimedBatches
-      .map((b) => `${b.lng},${b.lat}`)
-      .join(';');
-
+    const coordsParam = claimedBatches.map((b) => `${b.lng},${b.lat}`).join(';');
     const url = `https://router.project-osrm.org/route/v1/driving/${coordsParam}?overview=full&geometries=geojson`;
 
     setRouteLoading(true);
@@ -99,11 +194,21 @@ export default function App() {
   }, [claimedBatches]);
 
   const handleClaim = async (id) => {
+    const trimmed = volunteerName.trim();
+    if (!trimmed) {
+      alert('Enter your volunteer name first so the claim can be tracked.');
+      return;
+    }
     try {
-      const res = await fetch(`${API_URL}/${id}/claim`, { method: 'POST' });
+      const res = await fetch(`${API_URL}/${id}/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ volunteerName: trimmed }),
+      });
       if (!res.ok) {
         const text = await res.text();
         alert(`Claim failed (${res.status}): ${text}`);
+        await loadBatches();
         return;
       }
       const updated = await res.json();
@@ -117,9 +222,14 @@ export default function App() {
   const handleRelease = async (id) => {
     try {
       const res = await fetch(`${API_URL}/${id}/release`, { method: 'POST' });
+      if (res.status === 410) {
+        setBatches((prev) => prev.filter((b) => b.id !== id));
+        return;
+      }
       if (!res.ok) {
         const text = await res.text();
         alert(`Release failed (${res.status}): ${text}`);
+        await loadBatches();
         return;
       }
       const updated = await res.json();
@@ -174,8 +284,6 @@ export default function App() {
     }
   };
 
-  const availableCount = batches.length - claimedBatches.length;
-
   return (
     <div className="min-h-screen flex flex-col bg-slate-50">
       <header className="bg-emerald-700 text-white px-6 py-4 shadow-sm flex flex-wrap items-center justify-between gap-4">
@@ -213,93 +321,165 @@ export default function App() {
 
       <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-0">
         <section className="lg:col-span-5 xl:col-span-4 p-4 overflow-y-auto max-h-[calc(100vh-72px)] space-y-3 border-r border-slate-200 bg-white">
-          <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500">
-              Nearby Active Batches
+              Nearby Active Batches ({visibleBatches.length})
             </h2>
             <span className="text-xs text-emerald-600 flex items-center gap-1 font-medium">
               <Navigation className="w-3.5 h-3.5" /> Live API
             </span>
           </div>
 
-          {batches.map((batch) => {
-            const isUrgent = batch.minsLeft <= 30 && batch.status === 'AVAILABLE';
-            const isSelected = batch.id === selectedId;
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+            <div className="flex items-center gap-2">
+              <UserCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+              <input
+                type="text"
+                placeholder="Volunteer / NGO name for claims..."
+                value={volunteerName}
+                onChange={(e) => setVolunteerName(e.target.value)}
+                className="w-full px-2.5 py-1.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
+              />
+            </div>
 
-            return (
-              <div
-                key={batch.id}
-                onClick={() => setSelectedId(batch.id)}
-                className={`p-4 rounded-xl border transition cursor-pointer ${
-                  isSelected
-                    ? 'border-emerald-500 ring-2 ring-emerald-100 bg-emerald-50/30'
-                    : 'border-slate-200 hover:border-slate-300 bg-white'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <h3 className="font-semibold text-slate-900">{batch.item}</h3>
-                    <p className="text-sm text-slate-600">{batch.donor}</p>
-                  </div>
-                  <span
-                    className={`text-xs font-semibold px-2.5 py-1 rounded-full whitespace-nowrap ${
-                      batch.status === 'CLAIMED'
-                        ? 'bg-emerald-100 text-emerald-800'
-                        : isUrgent
-                        ? 'bg-amber-100 text-amber-800'
-                        : 'bg-sky-100 text-sky-800'
-                    }`}
-                  >
-                    {batch.status === 'CLAIMED' ? 'Claimed' : `${batch.minsLeft}m left`}
-                  </span>
-                </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              {['ALL', 'Veg', 'Non-Veg', 'Mixed'].map((diet) => (
+                <button
+                  key={diet}
+                  onClick={() => setDietaryFilter(diet)}
+                  className={`px-2.5 py-1 rounded-full font-medium transition cursor-pointer ${
+                    dietaryFilter === diet
+                      ? 'bg-emerald-700 text-white'
+                      : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {diet === 'ALL' ? 'All Diet' : diet}
+                </button>
+              ))}
+            </div>
 
-                <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
-                  <span className="flex items-center gap-1">
-                    <Package className="w-3.5 h-3.5 text-slate-400" />
-                    {batch.portions} portions
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <Clock className="w-3.5 h-3.5 text-slate-400" />
-                    {batch.dietary}
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <MapPin className="w-3.5 h-3.5 text-slate-400" />
-                    {batch.address}
-                  </span>
-                </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              {['ALL', 'AVAILABLE', 'CLAIMED'].map((status) => (
+                <button
+                  key={status}
+                  onClick={() => setStatusFilter(status)}
+                  className={`px-2.5 py-1 rounded-full font-medium transition cursor-pointer ${
+                    statusFilter === status
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {status === 'ALL' ? 'All Status' : status}
+                </button>
+              ))}
+            </div>
+          </div>
 
-                <div className="mt-4">
-                  {batch.status === 'AVAILABLE' ? (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleClaim(batch.id);
-                      }}
-                      className="w-full py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium transition cursor-pointer"
+          {visibleBatches.length === 0 ? (
+            <div className="p-6 text-center text-sm text-slate-500 border border-dashed border-slate-300 rounded-xl">
+              No active batches available right now.
+            </div>
+          ) : (
+            visibleBatches.map((batch) => {
+              const remainingMs = batch.expiresAt
+                ? Math.max(0, new Date(batch.expiresAt).getTime() - nowTick)
+                : 0;
+              const isUrgent = batch.status === 'AVAILABLE' && remainingMs <= 30 * 60 * 1000;
+              const isSelected = batch.id === selectedId;
+
+              return (
+                <div
+                  key={batch.id}
+                  onClick={() => setSelectedId(batch.id)}
+                  className={`p-4 rounded-xl border transition cursor-pointer ${
+                    isSelected
+                      ? 'border-emerald-500 ring-2 ring-emerald-100 bg-emerald-50/30'
+                      : 'border-slate-200 hover:border-slate-300 bg-white'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h3 className="font-semibold text-slate-900">{batch.item}</h3>
+                      <p className="text-sm text-slate-600">{batch.donor}</p>
+                    </div>
+                    <span
+                      className={`text-xs font-semibold px-2.5 py-1 rounded-full whitespace-nowrap tabular-nums ${
+                        batch.status === 'CLAIMED'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : isUrgent
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-sky-100 text-sky-800'
+                      }`}
                     >
-                      Claim Pickup Batch
-                    </button>
-                  ) : (
-                    <div className="flex items-center gap-2">
-                      <div className="flex-1 py-2 px-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-medium flex items-center justify-center gap-1.5">
-                        <CheckCircle2 className="w-4 h-4" /> Locked
-                      </div>
+                      {batch.status === 'CLAIMED'
+                        ? 'Claimed'
+                        : formatCountdown(batch.expiresAt, nowTick)}
+                    </span>
+                  </div>
+
+                  <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                    <span className="flex items-center gap-1">
+                      <Package className="w-3.5 h-3.5 text-slate-400" />
+                      {batch.portions} portions
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <Clock className="w-3.5 h-3.5 text-slate-400" />
+                      {batch.dietary}
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <MapPin className="w-3.5 h-3.5 text-slate-400" />
+                      {batch.address}
+                    </span>
+                  </div>
+
+                  {batch.status === 'CLAIMED' && batch.claimedBy && (
+                    <div className="mt-2.5 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between">
+                      <span>
+                        Claimed by <strong>{batch.claimedBy}</strong>
+                      </span>
+                      {batch.claimedAt && (
+                        <span className="text-emerald-700/80">
+                          {new Date(batch.claimedAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="mt-4">
+                    {batch.status === 'AVAILABLE' ? (
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleRelease(batch.id);
+                          handleClaim(batch.id);
                         }}
-                        className="py-2 px-3 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 text-sm font-medium transition cursor-pointer"
+                        className="w-full py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium transition cursor-pointer"
                       >
-                        Release Claim
+                        Claim Pickup Batch
                       </button>
-                    </div>
-                  )}
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <div className="flex-1 py-2 px-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-medium flex items-center justify-center gap-1.5">
+                          <CheckCircle2 className="w-4 h-4" /> Locked
+                        </div>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRelease(batch.id);
+                          }}
+                          className="py-2 px-3 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 text-sm font-medium transition cursor-pointer"
+                        >
+                          Release Claim
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })
+          )}
         </section>
 
         <section className="lg:col-span-7 xl:col-span-8 h-[450px] lg:h-[calc(100vh-72px)] relative">
@@ -337,7 +517,7 @@ export default function App() {
                 pathOptions={{ color: '#047857', weight: 5, opacity: 0.85 }}
               />
             )}
-            {batches.map((batch) => (
+            {visibleBatches.map((batch) => (
               <Marker key={batch.id} position={[batch.lat, batch.lng]}>
                 <Popup>
                   <div className="text-sm">
@@ -345,6 +525,7 @@ export default function App() {
                     <p className="text-slate-600">{batch.donor}</p>
                     <p className="mt-1 text-xs font-medium text-emerald-700">
                       {batch.portions} portions • {batch.status}
+                      {batch.claimedBy ? ` (${batch.claimedBy})` : ''}
                     </p>
                   </div>
                 </Popup>
@@ -423,7 +604,7 @@ export default function App() {
                   <label className="block font-medium text-slate-700 mb-1">Valid For (mins)</label>
                   <input
                     type="number"
-                    min="10"
+                    min="1"
                     max="480"
                     required
                     value={formData.minsLeft}
