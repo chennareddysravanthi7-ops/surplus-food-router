@@ -44,8 +44,9 @@ L.Icon.Default.mergeOptions({
   shadowUrl: markerShadow,
 });
 
-const API_URL = 'http://127.0.0.1:8000/api/batches';
-const AUTH_API_URL = 'http://127.0.0.1:8000/api/auth';
+const API_BASE = (import.meta.env.VITE_API_BASE ?? '').replace(/\/$/, '');
+const API_URL = `${API_BASE}/api/batches`;
+const AUTH_API_URL = `${API_BASE}/api/auth`;
 const VOLUNTEER_STORAGE_KEY = 'surplus_router_volunteer_name';
 const AUTH_STORAGE_KEY = 'surplus_router_user_session';
 const DEFAULT_CENTER = [13.037, 80.17];
@@ -253,8 +254,19 @@ export default function App() {
   useEffect(() => {
     loadBatches().catch((err) => {
       console.error('Failed to load batches:', err);
-      setErrorMsg('Cannot load batches from FastAPI (http://127.0.0.1:8000). Check uvicorn.');
+      setErrorMsg('Cannot load batches from FastAPI via /api/batches. Check uvicorn and Vite proxy.');
     });
+  }, [loadBatches]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      loadBatches().catch(() => {
+        // Keep current board state on transient poll blips
+      });
+    }, 12000);
+
+    return () => clearInterval(timer);
   }, [loadBatches]);
 
   useEffect(() => {
@@ -785,7 +797,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF9F6] text-slate-900">
-      {/* Sticky Glass Navigation Bar — strictly role-gated */}
       <header className="sticky top-0 z-40 bg-white/85 backdrop-blur-md border-b border-slate-200/80">
         <div className="max-w-7xl mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-4">
           <button
@@ -918,7 +929,6 @@ export default function App() {
         </div>
       )}
 
-      {/* PAGE 1: Home / Two Separate Logins */}
       {activePage === 'home' && (
         <section className="flex-1 bg-[#FAF9F6]">
           <div className="max-w-7xl mx-auto px-5 sm:px-8 py-14 lg:py-20">
@@ -996,7 +1006,6 @@ export default function App() {
                 )}
               </div>
 
-              {/* Live Impact & CO2 Strip */}
               <div className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-1 gap-4">
                 <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
                   <div>
@@ -1036,7 +1045,7 @@ export default function App() {
                 <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-center justify-between">
                   <div>
                     <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                      Est. CO₂ Avoided
+                      Est. CO2 Avoided
                     </p>
                     <p className="mt-1 text-3xl font-bold text-amber-600 tabular-nums">
                       {co2AvoidedKg}{' '}
@@ -1054,7 +1063,6 @@ export default function App() {
         </section>
       )}
 
-      {/* PAGE 2: Donor Hub (Strict Donor-only gate) */}
       {activePage === 'donor' && !isDonorAuthenticated && (
         <section className="flex-1 flex items-center justify-center px-5 py-14">
           <div className="bg-white rounded-3xl border border-amber-200 shadow-sm max-w-md w-full p-7 text-center space-y-4">
@@ -1094,7 +1102,6 @@ export default function App() {
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Donor Post Form */}
             <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200 shadow-sm p-6">
               <form onSubmit={handleAddBatch} className="space-y-4 text-sm">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1238,7 +1245,6 @@ export default function App() {
               </form>
             </div>
 
-            {/* Donor Active Postings Status */}
             <div className="lg:col-span-5 bg-white rounded-3xl border border-slate-200 shadow-sm p-6 space-y-4">
               <div className="flex items-center justify-between">
                 <h2 className="text-base font-bold text-slate-950">
@@ -1299,7 +1305,6 @@ export default function App() {
         </section>
       )}
 
-      {/* PAGE 3: Volunteer Hub (Strict Volunteer-only gate) */}
       {activePage === 'volunteer' && !isVolunteerAuthenticated && (
         <section className="flex-1 flex items-center justify-center px-5 py-14">
           <div className="bg-white rounded-3xl border border-emerald-200 shadow-sm max-w-md w-full p-7 text-center space-y-4">
@@ -1348,7 +1353,6 @@ export default function App() {
           </div>
 
           <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden grid grid-cols-1 lg:grid-cols-12">
-            {/* Sidebar List */}
             <aside className="lg:col-span-5 xl:col-span-4 p-5 overflow-y-auto max-h-[680px] space-y-3 border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-50/40">
               <div className="p-3.5 rounded-2xl bg-white border border-slate-200 space-y-3 shadow-2xs">
                 <div className="flex items-center gap-2">
@@ -1574,7 +1578,6 @@ export default function App() {
               )}
             </aside>
 
-            {/* Interactive Map */}
             <div className="lg:col-span-7 xl:col-span-8 h-[480px] lg:h-[680px] relative">
               <div className="absolute top-4 left-1/2 -translate-x-1/2 z-[400] bg-white/95 backdrop-blur-md border border-slate-200 shadow-md rounded-2xl sm:rounded-full px-4 py-2 text-xs sm:text-sm flex flex-wrap items-center justify-center gap-2.5 max-w-[94%]">
                 <Route className="w-4 h-4 text-emerald-800 shrink-0" />
@@ -1667,7 +1670,6 @@ export default function App() {
         </section>
       )}
 
-      {/* PAGE 4: How It Works */}
       {activePage === 'guide' && (
         <section className="max-w-7xl w-full mx-auto px-5 sm:px-8 py-14 flex-1">
           <div className="text-center max-w-xl mx-auto mb-10">
@@ -1710,7 +1712,6 @@ export default function App() {
         </section>
       )}
 
-      {/* PAGE 5: Two Separate Login / Signup Portals */}
       {activePage === 'login' && (
         <section className="flex-1 flex items-center justify-center px-5 py-14">
           <div className="bg-white rounded-3xl border border-slate-200 shadow-sm max-w-md w-full p-7">
@@ -1875,7 +1876,6 @@ export default function App() {
         </section>
       )}
 
-      {/* Footer */}
       <footer className="mt-auto border-t border-slate-200 bg-white">
         <div className="max-w-7xl mx-auto px-5 sm:px-8 py-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500">
           <div className="flex items-center gap-2 font-medium text-slate-700">
